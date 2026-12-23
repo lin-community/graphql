@@ -1,0 +1,373 @@
+//! Input value, argument, directive, type reference, and variable definition parsing.
+
+import core.math
+
+@NoGC
+fun ParseIntExact(s: String) -> ?I64 {
+	let bytes = s.Bytes()
+	let n = bytes.Len()
+	if n == 0 { return .None }
+	var i: I64 = 0
+	var neg = false
+	if bytes[0] == b'-' {
+		neg = true
+		i = 1
+	}
+	if i >= n { return .None }
+	let maxPos: I64 = 9223372036854775807
+	let limitDiv: I64 = maxPos / 10
+	var acc: I64 = 0
+	var minInt = false
+	for i < n {
+		let d = (bytes[i] - b'0') as I64
+		if d < 0 || d > 9 { return .None }
+		if acc > limitDiv { return .None }
+		if acc == limitDiv {
+			if neg && d == 8 && i + 1 == n {
+				minInt = true
+			} else if d > 7 {
+				return .None
+			}
+		}
+		if !minInt {
+			acc = acc * 10 + d
+		}
+		i += 1
+	}
+	if minInt { return .Some(-9223372036854775807 - 1) }
+	if neg { return .Some(0 - acc) }
+	.Some(acc)
+}
+
+def Parser {
+	fun FlushArgs(var self, local: List[Argument]) -> RangeSlice {
+		if local.Len() == 0 { return RangeSlice{ start: 0i32; count: 0i32 } }
+		let start = self.doc.arguments.Len() as I32
+		for i in 0..local.Len() {
+			self.doc.arguments.Push(local[i])
+		}
+		RangeSlice{ start: start; count: local.Len() as I32 }
+	}
+
+	fun FlushDirs(var self, local: List[Directive]) -> RangeSlice {
+		if local.Len() == 0 { return RangeSlice{ start: 0i32; count: 0i32 } }
+		let start = self.doc.directives.Len() as I32
+		for i in 0..local.Len() {
+			self.doc.directives.Push(local[i])
+		}
+		RangeSlice{ start: start; count: local.Len() as I32 }
+	}
+
+	fun FlushVarDefs(var self, local: List[VariableDef]) -> RangeSlice {
+		if local.Len() == 0 { return RangeSlice{ start: 0i32; count: 0i32 } }
+		let start = self.doc.varDefs.Len() as I32
+		for i in 0..local.Len() {
+			self.doc.varDefs.Push(local[i])
+		}
+		RangeSlice{ start: start; count: local.Len() as I32 }
+	}
+
+	fun ParseValue(var self, depth: I64, key: String) -> NodeId ! GqlError {
+		let tok = self.cur
+		try self.BumpNodes(tok.line, tok.column)
+		match tok.kind {
+			.Dollar => {
+				_ = try self.Advance()
+				let nameTok = try self.ExpectName("expected variable name after '$'")
+				let id = self.doc.values.Len() as NodeId
+				self.doc.values.Push(AstValue{
+					kind: .Variable
+					key: key
+					text: self.lex.TokenText(nameTok)
+					line: tok.line
+					column: tok.column
+				})
+				.Ok(id)
+			}
+			.Int => {
+				_ = try self.Advance()
+				let raw = self.lex.TokenText(tok)
+				let iv = match ParseIntExact(raw) {
+					.Some(v) => v
+					.None => return .Err(GqlError.At(.Syntax, "integer literal overflow", tok.line, tok.column))
+				}
+				let id = self.doc.values.Len() as NodeId
+				self.doc.values.Push(AstValue{
+					kind: .Int
+					key: key
+					text: raw
+					intVal: iv
+					line: tok.line
+					column: tok.column
+				})
+				.Ok(id)
+			}
+			.Float => {
+				_ = try self.Advance()
+				let raw = self.lex.TokenText(tok)
+				let fv = match math.ParseF64(raw.Bytes()) {
+					.Some(v) => v
+					.None => return .Err(GqlError.At(.Syntax, "invalid float literal", tok.line, tok.column))
+				}
+				let id = self.doc.values.Len() as NodeId
+				self.doc.values.Push(AstValue{
+					kind: .Float
+					key: key
+					text: raw
+					floatVal: fv
+					line: tok.line
+					column: tok.column
+				})
+				.Ok(id)
+			}
+			.Str => {
+				_ = try self.Advance()
+				let id = self.doc.values.Len() as NodeId
+				self.doc.values.Push(AstValue{
+					kind: .Str
+					key: key
+					text: self.lex.TokenText(tok)
+					line: tok.line
+					column: tok.column
+				})
+				.Ok(id)
+			}
+			.Name => {
+				_ = try self.Advance()
+				let word = self.lex.TokenText(tok)
+				let id = self.doc.values.Len() as NodeId
+				if word == "true" {
+					self.doc.values.Push(AstValue{
+						kind: .Bool
+						key: key
+						text: word
+						boolVal: true
+						line: tok.line
+						column: tok.column
+					})
+				} else if word == "false" {
+					self.doc.values.Push(AstValue{
+						kind: .Bool
+						key: key
+						text: word
+						boolVal: false
+						line: tok.line
+						column: tok.column
+					})
+				} else if word == "null" {
+					self.doc.values.Push(AstValue{
+						kind: .Null
+						key: key
+						text: word
+						line: tok.line
+						column: tok.column
+					})
+				} else {
+					self.doc.values.Push(AstValue{
+						kind: .Enum
+						key: key
+						text: word
+						line: tok.line
+						column: tok.column
+					})
+				}
+				.Ok(id)
+			}
+			.LBracket => {
+				try self.CheckDepth(depth + 1, tok.line, tok.column)
+				_ = try self.Advance()
+				let listId = self.doc.values.Len() as NodeId
+				self.doc.values.Push(AstValue{
+					kind: .ListVal
+					key: key
+					line: tok.line
+					column: tok.column
+				})
+				var first = NO_NODE
+				var last = NO_NODE
+				var count: I32 = 0i32
+				for self.cur.kind != .RBracket {
+					if self.cur.kind == .Eof {
+						return .Err(GqlError.At(.Syntax, "unterminated list value", tok.line, tok.column))
+					}
+					let itemId = try self.ParseValue(depth + 1, "")
+					if first == NO_NODE {
+						first = itemId
+					} else {
+						var prev = self.doc.values[last as I64]
+						prev.nextSibling = itemId
+						self.doc.values.Set(last as I64, prev)
+					}
+					last = itemId
+					count += 1i32
+				}
+				_ = try self.Advance()
+				var node = self.doc.values[listId as I64]
+				node.firstChild = first
+				node.childCount = count
+				self.doc.values.Set(listId as I64, node)
+				.Ok(listId)
+			}
+			.LBrace => {
+				try self.CheckDepth(depth + 1, tok.line, tok.column)
+				_ = try self.Advance()
+				let objId = self.doc.values.Len() as NodeId
+				self.doc.values.Push(AstValue{
+					kind: .ObjectVal
+					key: key
+					line: tok.line
+					column: tok.column
+				})
+				let seen: Map[String, Bool] = Map.New()
+				var first = NO_NODE
+				var last = NO_NODE
+				var count: I32 = 0i32
+				for self.cur.kind != .RBrace {
+					if self.cur.kind == .Eof {
+						return .Err(GqlError.At(.Syntax, "unterminated input object value", tok.line, tok.column))
+					}
+					let kTok = try self.ExpectName("expected input object field name")
+					let kName = self.lex.TokenText(kTok)
+					match seen.Get(kName) {
+						.Some(_) => return .Err(GqlError.At(.Syntax, "duplicate input object field '" + kName + "'", kTok.line, kTok.column))
+						.None => seen.Set(kName, true)
+					}
+					_ = try self.ExpectKind(.Colon, "expected ':' after input object field name")
+					let valId = try self.ParseValue(depth + 1, kName)
+					if first == NO_NODE {
+						first = valId
+					} else {
+						var prev = self.doc.values[last as I64]
+						prev.nextSibling = valId
+						self.doc.values.Set(last as I64, prev)
+					}
+					last = valId
+					count += 1i32
+				}
+				_ = try self.Advance()
+				var node = self.doc.values[objId as I64]
+				node.firstChild = first
+				node.childCount = count
+				self.doc.values.Set(objId as I64, node)
+				.Ok(objId)
+			}
+			_ => .Err(GqlError.At(.Syntax, "unexpected token in value", tok.line, tok.column))
+		}
+	}
+
+	fun ParseArguments(var self, depth: I64) -> RangeSlice ! GqlError {
+		if self.cur.kind != .LParen {
+			return .Ok(RangeSlice{ start: 0i32; count: 0i32 })
+		}
+		let openTok = try self.Advance()
+		let local: List[Argument] = List.New()
+		let seen: Map[String, Bool] = Map.New()
+		if self.cur.kind == .RParen {
+			return .Err(GqlError.At(.Syntax, "empty argument list is not allowed", openTok.line, openTok.column))
+		}
+		for self.cur.kind != .RParen {
+			if self.cur.kind == .Eof {
+				return .Err(GqlError.At(.Syntax, "unterminated argument list", openTok.line, openTok.column))
+			}
+			let nTok = try self.ExpectName("expected argument name")
+			let aName = self.lex.TokenText(nTok)
+			match seen.Get(aName) {
+				.Some(_) => return .Err(GqlError.At(.Validation, "duplicate argument '" + aName + "'", nTok.line, nTok.column))
+				.None => seen.Set(aName, true)
+			}
+			_ = try self.ExpectKind(.Colon, "expected ':' after argument name")
+			try self.BumpNodes(nTok.line, nTok.column)
+			let valId = try self.ParseValue(depth, "")
+			local.Push(Argument{
+				name: aName
+				valueId: valId
+				line: nTok.line
+				column: nTok.column
+			})
+		}
+		_ = try self.Advance()
+		.Ok(self.FlushArgs(local))
+	}
+
+	fun ParseDirectives(var self, depth: I64) -> RangeSlice ! GqlError {
+		if self.cur.kind != .At { return .Ok(RangeSlice{ start: 0i32; count: 0i32 }) }
+		let local: List[Directive] = List.New()
+		for self.cur.kind == .At {
+			let atTok = try self.Advance()
+			try self.BumpNodes(atTok.line, atTok.column)
+			let nTok = try self.ExpectName("expected directive name after '@'")
+			let argsRange = try self.ParseArguments(depth)
+			local.Push(Directive{
+				name: self.lex.TokenText(nTok)
+				argsStart: argsRange.start
+				argsCount: argsRange.count
+				line: atTok.line
+				column: atTok.column
+			})
+		}
+		.Ok(self.FlushDirs(local))
+	}
+
+	fun ParseTypeRef(var self, depth: I64) -> TypeRefInfo ! GqlError {
+		try self.CheckDepth(depth, self.cur.line, self.cur.column)
+		var base = ""
+		if self.cur.kind == .LBracket {
+			_ = try self.Advance()
+			let inner = try self.ParseTypeRef(depth + 1)
+			_ = try self.ExpectKind(.RBracket, "expected ']' closing list type")
+			base = "[" + inner.name + "]"
+		} else {
+			let nTok = try self.ExpectName("expected type name")
+			base = self.lex.TokenText(nTok)
+		}
+		var nonNull = false
+		if self.cur.kind == .Bang {
+			_ = try self.Advance()
+			nonNull = true
+			base = base + "!"
+		}
+		.Ok(TypeRefInfo{ name: base; isNonNull: nonNull })
+	}
+
+	fun ParseVariableDefs(var self, depth: I64) -> RangeSlice ! GqlError {
+		if self.cur.kind != .LParen {
+			return .Ok(RangeSlice{ start: 0i32; count: 0i32 })
+		}
+		let openTok = try self.Advance()
+		if self.cur.kind == .RParen {
+			return .Err(GqlError.At(.Syntax, "empty variable definition list", openTok.line, openTok.column))
+		}
+		let local: List[VariableDef] = List.New()
+		let seen: Map[String, Bool] = Map.New()
+		for self.cur.kind != .RParen {
+			if self.cur.kind == .Eof {
+				return .Err(GqlError.At(.Syntax, "unterminated variable definition list", openTok.line, openTok.column))
+			}
+			let dTok = try self.ExpectKind(.Dollar, "expected '$' in variable definition")
+			let nTok = try self.ExpectName("expected variable name")
+			let vName = self.lex.TokenText(nTok)
+			match seen.Get(vName) {
+				.Some(_) => return .Err(GqlError.At(.Validation, "duplicate variable '$" + vName + "'", nTok.line, nTok.column))
+				.None => seen.Set(vName, true)
+			}
+			_ = try self.ExpectKind(.Colon, "expected ':' after variable name")
+			let tInfo = try self.ParseTypeRef(depth + 1)
+			var defId = NO_NODE
+			if self.cur.kind == .Equals {
+				_ = try self.Advance()
+				defId = try self.ParseValue(depth, "")
+			}
+			try self.BumpNodes(dTok.line, dTok.column)
+			local.Push(VariableDef{
+				name: vName
+				typeName: tInfo.name
+				isNonNull: tInfo.isNonNull
+				defaultValueId: defId
+				line: dTok.line
+				column: dTok.column
+			})
+		}
+		_ = try self.Advance()
+		.Ok(self.FlushVarDefs(local))
+	}
+}

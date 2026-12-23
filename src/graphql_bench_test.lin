@@ -1,0 +1,158 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+const SMALL_QUERIES: Slice[String] = ["{ ping }", "{ user(id: 1) { id name } }", "query Q { a: ping b: ping }", "{ __typename ping }"]
+
+const MEDIUM_QUERIES: Slice[String] = ["""
+	query GetUser($id: Int!, $show: Boolean = true) {
+		user(id: $id) {
+			id
+			name
+			profile @include(if: $show) {
+				bio
+			}
+		}
+		posts {
+			id
+			title
+		}
+		ping
+	}
+	""", """
+	query GetFeed($limit: Int = 10) {
+		__typename
+		posts(limit: $limit) {
+			id
+			title
+		}
+		lead: user(id: 42) {
+			id
+			name
+			role
+		}
+		ping
+	}
+	"""]
+
+const FRAG_QUERY: String = """
+	query WithFragments {
+		user(id: 1) {
+			...UserBasic
+			...UserMeta
+		}
+		posts {
+			...PostCore
+		}
+		ping
+	}
+	fragment UserBasic on User { id name }
+	fragment UserMeta on User { role profile { bio } }
+	fragment PostCore on Post { id title }
+	"""
+
+fun BenchF1(a: String, p: String) -> String ! GqlError {
+	_ = a
+	_ = p
+	.Ok("1")
+}
+
+fun BenchF2(a: String, p: String) -> String ! GqlError {
+	_ = a
+	_ = p
+	.Ok("\"two\"")
+}
+
+fun BenchF3(a: String, p: String) -> String ! GqlError {
+	_ = a
+	_ = p
+	.Ok("true")
+}
+
+fun BenchF4(a: String, p: String) -> String ! GqlError {
+	_ = a
+	_ = p
+	.Ok("{\"ok\":true}")
+}
+
+fun BenchF5(a: String, p: String) -> String ! GqlError {
+	_ = a
+	_ = p
+	.Ok("[1,2,3]")
+}
+
+fun BenchMakeSchema() -> Schema {
+	var s = Schema.New()
+	s.AddQueryField("f1", 1, BenchF1)
+	s.AddQueryField("f2", 2, BenchF2)
+	s.AddQueryField("f3", 3, BenchF3)
+	s.AddQueryField("f4", 4, BenchF4)
+	s.AddQueryField("f5", 5, BenchF5)
+	s
+}
+
+@Bench
+fun BenchLexSmallQuery(b: ^testing.Bench) {
+	let limits = GqlLimits.Default()
+	let counter: List[I64] = [0]
+	b.SetBytes(SMALL_QUERIES[1].Len())
+	b.Iter(() => {
+		let idx = counter[0] % SMALL_QUERIES.Len()
+		let count = match LexAll(SMALL_QUERIES[idx], limits) {
+			.Ok(toks) => toks.Len()
+			.Err(_) => -1
+		}
+		b.Keep(count)
+		counter.Set(0, counter[0] + 1)
+	})
+	b.Keep(counter[0])
+}
+
+@Bench
+fun BenchParseMediumQuery(b: ^testing.Bench) {
+	let limits = GqlLimits.Default()
+	let counter: List[I64] = [0]
+	b.SetBytes(MEDIUM_QUERIES[0].Len())
+	b.Iter(() => {
+		let idx = counter[0] % MEDIUM_QUERIES.Len()
+		let nodes = match ParseDocument(MEDIUM_QUERIES[idx], limits) {
+			.Ok(doc) => doc.NodeCount()
+			.Err(_) => -1
+		}
+		b.Keep(nodes)
+		counter.Set(0, counter[0] + 1)
+	})
+	b.Keep(counter[0])
+}
+
+@Bench
+fun BenchValidateFragmentQuery(b: ^testing.Bench) {
+	let limits = GqlLimits.Default()
+	let doc = match ParseDocumentRaw(FRAG_QUERY, limits) {
+		.Ok(d) => d
+		.Err(e) => panic ("bench frag query parse failed: " + e.ToString())
+	}
+	b.SetBytes(FRAG_QUERY.Len())
+	b.Iter(() => {
+		let ok = match ValidateDocument(doc, limits) {
+			.Ok(_) => 1
+			.Err(_) => 0
+		}
+		b.Keep(ok)
+	})
+}
+
+@Bench
+fun BenchExecuteQuery5Fields(b: ^testing.Bench) {
+	let schema = BenchMakeSchema()
+	let limits = GqlLimits.Default()
+	let reqs: List[GraphQlRequest] = [GraphQlRequest{ query: "{ f1 f2 f3 f4 f5 }" }, GraphQlRequest{ query: "{ a: f1 b: f2 c: f3 d: f4 e: f5 }" }]
+	let counter: List[I64] = [0]
+	b.Iter(() => {
+		let idx = counter[0] % reqs.Len()
+		let resp = schema.Execute(reqs[idx], limits)
+		b.Keep(resp.ToJson().Len())
+		counter.Set(0, counter[0] + 1)
+	})
+	b.Keep(counter[0])
+}

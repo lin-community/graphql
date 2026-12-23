@@ -1,0 +1,174 @@
+//! Structured errors, resource limits, and request/response envelopes for GraphQL.
+
+import std.json
+
+/// Machine-matchable category for GraphQL lexing, parsing, validation, and execution errors.
+pub enum GqlErrorKind {
+	Syntax
+	Validation
+	Execution
+	LimitExceeded
+	CycleDetected
+}
+
+def GqlErrorKind: Eq {
+	pub fun Eq(self, other: GqlErrorKind) -> Bool {
+		match self {
+			.Syntax => match other {
+				.Syntax => true
+				_ => false
+			}
+			.Validation => match other {
+				.Validation => true
+				_ => false
+			}
+			.Execution => match other {
+				.Execution => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.CycleDetected => match other {
+				.CycleDetected => true
+				_ => false
+			}
+		}
+	}
+}
+
+def GqlErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Syntax => "Syntax"
+			.Validation => "Validation"
+			.Execution => "Execution"
+			.LimitExceeded => "LimitExceeded"
+			.CycleDetected => "CycleDetected"
+		}
+	}
+}
+
+/// Structured error returned by GraphQL lexing, parsing, validation, and execution.
+pub struct GqlError {
+	pub kind: GqlErrorKind
+	pub message: String
+	pub line: I64 = 0
+	pub column: I64 = 0
+}
+
+def GqlError {
+	/// Creates an error with no source location.
+	@NoGC
+	pub fun New(kind: GqlErrorKind, message: String) -> GqlError {
+		GqlError{
+			kind: kind
+			message: message
+			line: 0
+			column: 0
+		}
+	}
+
+	/// Creates an error carrying a 1-indexed `line` and `column`.
+	@NoGC
+	pub fun At(kind: GqlErrorKind, message: String, line: I64, column: I64) -> GqlError {
+		GqlError{
+			kind: kind
+			message: message
+			line: line
+			column: column
+		}
+	}
+
+	/// Appends this error as a GraphQL JSON error object into `sb`.
+	pub fun WriteJson(self, sb: StringBuilder) {
+		sb.Append("{\"message\":\"")
+		sb.Append(json.EscapeString(self.message))
+		sb.Append("\"")
+		if self.line > 0 {
+			sb.Append(",\"locations\":[{\"line\":")
+			sb.Append(self.line.ToString())
+			sb.Append(",\"column\":")
+			let col = if self.column > 0 { self.column } else { 1 }
+			sb.Append(col.ToString())
+			sb.Append("}]")
+		}
+		sb.Append(",\"extensions\":{\"code\":\"")
+		sb.Append(self.kind.ToString())
+		sb.Append("\"}}")
+	}
+}
+
+def GqlError: ToString {
+	pub fun ToString(self) -> String {
+		let base = if self.message.Len() == 0 { self.kind.ToString() } else { self.kind.ToString() + ": " + self.message }
+		if self.line <= 0 { return base }
+		base + " (line " + self.line.ToString() + ", col " + self.column.ToString() + ")"
+	}
+}
+
+/// Hard resource budgets enforced before allocation and after named fragment expansion.
+pub struct GqlLimits {
+	pub maxBytes: I64 = 262144
+	pub maxDepth: I64 = 16
+	pub maxNodes: I64 = 4096
+	pub maxAliases: I64 = 32
+	pub maxComplexity: I64 = 500
+}
+
+def GqlLimits {
+	/// Returns the default GraphQL DoS protection limits.
+	@NoGC
+	pub fun Default() -> GqlLimits {
+		GqlLimits{}
+	}
+
+	/// Rejects negative budget values before lexing, parsing, or execution.
+	@NoGC
+	pub fun Validate(self) -> Unit ! GqlError {
+		if self.maxBytes < 0 || self.maxDepth < 0 || self.maxNodes < 0 || self.maxAliases < 0 || self.maxComplexity < 0 {
+			return .Err(GqlError.New(.LimitExceeded, "limits must be non-negative"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Incoming GraphQL request payload.
+pub struct GraphQlRequest {
+	pub query: String
+	pub operationName: String = ""
+	pub variablesJson: String = ""
+}
+
+/// Outgoing GraphQL execution response holding raw JSON `data` and structured `errors`.
+pub struct GraphQlResponse {
+	pub dataJson: String
+	pub errors: List[GqlError]
+}
+
+def GraphQlResponse {
+	/// Serializes the response to a standard RFC 8259 GraphQL JSON envelope.
+	pub fun ToJson(self) -> String {
+		let data = if self.dataJson.Len() == 0 { "null" } else { self.dataJson }
+		let cap = data.Len() + 32 + self.errors.Len() * 96
+		let sb = StringBuilder.WithCapacity(cap)
+		sb.Append("{\"data\":")
+		sb.Append(data)
+		if self.errors.Len() > 0 {
+			sb.Append(",\"errors\":[")
+			for i in 0..self.errors.Len() {
+				if i > 0 {
+					sb.AppendByte(b',')
+				}
+				self.errors[i].WriteJson(sb)
+			}
+			sb.AppendByte(b']')
+		}
+		sb.AppendByte(b'}')
+		sb.Build()
+	}
+}
+
+/// Synchronous GraphQL field resolver returning a JSON fragment string or a `GqlError`.
+pub type ResolverFn = (String, String) -> String ! GqlError

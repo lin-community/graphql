@@ -1,0 +1,317 @@
+//! GraphQL string, block-string indentation stripping, and Unicode escape decoding.
+
+@NoGC
+fun HexVal(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
+	if b >= b'a' && b <= b'f' { return (b - b'a') as I64 + 10 }
+	if b >= b'A' && b <= b'F' { return (b - b'A') as I64 + 10 }
+	-1
+}
+
+fun AppendUtf8Codepoint(sb: StringBuilder, cp: I64) {
+	if cp <= 0x7F {
+		sb.AppendByte(cp as U8)
+	} else if cp <= 0x7FF {
+		sb.AppendByte((0xC0 | cp >> 6) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	} else if cp <= 0xFFFF {
+		sb.AppendByte((0xE0 | cp >> 12) as U8)
+		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	} else {
+		sb.AppendByte((0xF0 | cp >> 18) as U8)
+		sb.AppendByte((0x80 | cp >> 12 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	}
+}
+
+@NoGC
+fun IsBlankLine(s: String) -> Bool {
+	let b = s.Bytes()
+	for i in 0..b.Len() {
+		if b[i] != b' ' && b[i] != b'\t' { return false }
+	}
+	true
+}
+
+fun StripBlockStringIndent(raw: String) -> String {
+	let n = raw.Len()
+	if n == 0 { return "" }
+	let bytes = raw.Bytes()
+	let lines: List[String] = List.New()
+	var start: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b == b'\r' {
+			lines.Push(raw.Slice(start, i))
+			i += 1
+			if i < n && bytes[i] == b'\n' {
+				i += 1
+			}
+			start = i
+		} else if b == b'\n' {
+			lines.Push(raw.Slice(start, i))
+			i += 1
+			start = i
+		} else {
+			i += 1
+		}
+	}
+	lines.Push(raw.Slice(start, n))
+
+	var commonIndent: I64 = -1
+	for idx in 1..lines.Len() {
+		let ln = lines[idx]
+		let lb = ln.Bytes()
+		var ws: I64 = 0
+		for ws < lb.Len() && (lb[ws] == b' ' || lb[ws] == b'\t') {
+			ws += 1
+		}
+		if ws < lb.Len() {
+			if commonIndent < 0 || ws < commonIndent {
+				commonIndent = ws
+			}
+		}
+	}
+
+	if commonIndent > 0 {
+		for idx in 1..lines.Len() {
+			let ln = lines[idx]
+			if ln.Len() >= commonIndent {
+				lines.Set(idx, ln.Slice(commonIndent, ln.Len()))
+			} else {
+				lines.Set(idx, "")
+			}
+		}
+	}
+
+	var first: I64 = 0
+	for first < lines.Len() && IsBlankLine(lines[first]) {
+		first += 1
+	}
+	var last: I64 = lines.Len() - 1
+	for last >= first && IsBlankLine(lines[last]) {
+		last -= 1
+	}
+	if first > last { return "" }
+	let sb = StringBuilder.WithCapacity(n)
+	for idx in first..last + 1 {
+		if idx > first {
+			sb.AppendByte(b'\n')
+		}
+		sb.Append(lines[idx])
+	}
+	sb.Build()
+}
+
+def Lexer {
+	fun ReadUnicodeEscape(var self, line: I64, col: I64) -> I64 ! GqlError {
+		if self.pos < self.len && self.bytes[self.pos] == b'{' {
+			self.pos += 1
+			self.column += 1
+			var cp: I64 = 0
+			var digits: I64 = 0
+			for self.pos < self.len && self.bytes[self.pos] != b'}' {
+				let hv = HexVal(self.bytes[self.pos])
+				if hv < 0 {
+					return .Err(GqlError.At(.Syntax, "invalid unicode escape", line, col))
+				}
+				cp = cp << 4 | hv
+				digits += 1
+				if cp > 0x10FFFF {
+					return .Err(GqlError.At(.Syntax, "unicode escape out of range", line, col))
+				}
+				self.pos += 1
+				self.column += 1
+			}
+			if digits == 0 || self.pos >= self.len || self.bytes[self.pos] != b'}' {
+				return .Err(GqlError.At(.Syntax, "unterminated unicode escape", line, col))
+			}
+			self.pos += 1
+			self.column += 1
+			if cp >= 0xD800 && cp <= 0xDFFF {
+				return .Err(GqlError.At(.Syntax, "lone surrogate in unicode escape", line, col))
+			}
+			return .Ok(cp)
+		}
+		if self.pos + 4 > self.len {
+			return .Err(GqlError.At(.Syntax, "truncated unicode escape", line, col))
+		}
+		var cp: I64 = 0
+		for _ in 0..4 {
+			let hv = HexVal(self.bytes[self.pos])
+			if hv < 0 {
+				return .Err(GqlError.At(.Syntax, "invalid unicode escape digit", line, col))
+			}
+			cp = cp << 4 | hv
+			self.pos += 1
+			self.column += 1
+		}
+		if cp >= 0xD800 && cp <= 0xDBFF {
+			if self.pos + 6 > self.len || self.bytes[self.pos] != b'\\' || self.bytes[self.pos + 1] != b'u' {
+				return .Err(GqlError.At(.Syntax, "unpaired high surrogate", line, col))
+			}
+			self.pos += 2
+			self.column += 2
+			var low: I64 = 0
+			for _ in 0..4 {
+				let hv = HexVal(self.bytes[self.pos])
+				if hv < 0 {
+					return .Err(GqlError.At(.Syntax, "invalid low surrogate escape", line, col))
+				}
+				low = low << 4 | hv
+				self.pos += 1
+				self.column += 1
+			}
+			if low < 0xDC00 || low > 0xDFFF {
+				return .Err(GqlError.At(.Syntax, "invalid low surrogate range", line, col))
+			}
+			return .Ok(0x10000 + (cp - 0xD800 << 10) + (low - 0xDC00))
+		}
+		if cp >= 0xDC00 && cp <= 0xDFFF {
+			return .Err(GqlError.At(.Syntax, "unpaired low surrogate", line, col))
+		}
+		.Ok(cp)
+	}
+
+	fun ReadBlockString(var self, start: I64, line: I64, col: I64) -> Token ! GqlError {
+		self.pos += 3
+		self.column += 3
+		let sb = StringBuilder.WithCapacity(32)
+		var chunkStart = self.pos
+		for self.pos < self.len {
+			let b = self.bytes[self.pos]
+			if b == 0u8 {
+				return .Err(GqlError.At(.Syntax, "unexpected NUL byte in block string", self.line, self.column))
+			}
+			if b == b'\\' && self.pos + 3 < self.len && self.bytes[self.pos + 1] == b'"' && self.bytes[self.pos + 2] == b'"' && self.bytes[self.pos + 3] == b'"' {
+				if self.pos > chunkStart {
+					sb.Append(self.src.Slice(chunkStart, self.pos))
+				}
+				sb.Append("\"\"\"")
+				self.pos += 4
+				self.column += 4
+				chunkStart = self.pos
+			} else if b == b'"' && self.pos + 2 < self.len && self.bytes[self.pos + 1] == b'"' && self.bytes[self.pos + 2] == b'"' {
+				if self.pos > chunkStart {
+					sb.Append(self.src.Slice(chunkStart, self.pos))
+				}
+				self.pos += 3
+				self.column += 3
+				let cleaned = StripBlockStringIndent(sb.Build())
+				return .Ok(Token{
+					kind: .Str
+					start: start
+					end: self.pos
+					line: line
+					column: col
+					text: cleaned
+					hasText: true
+				})
+			} else if b == b'\r' {
+				self.pos += 1
+				if self.pos < self.len && self.bytes[self.pos] == b'\n' {
+					self.pos += 1
+				}
+				self.line += 1
+				self.column = 1
+			} else if b == b'\n' {
+				self.pos += 1
+				self.line += 1
+				self.column = 1
+			} else {
+				self.pos += 1
+				self.column += 1
+			}
+		}
+		.Err(GqlError.At(.Syntax, "unterminated block string", line, col))
+	}
+
+	fun ReadString(var self, start: I64, line: I64, col: I64) -> Token ! GqlError {
+		if self.pos + 2 < self.len && self.bytes[self.pos + 1] == b'"' && self.bytes[self.pos + 2] == b'"' {
+			return self.ReadBlockString(start, line, col)
+		}
+		self.pos += 1
+		self.column += 1
+		let contentStart = self.pos
+		var hasEscape = false
+		let sb = StringBuilder.WithCapacity(16)
+		var chunkStart = contentStart
+		for self.pos < self.len {
+			let b = self.bytes[self.pos]
+			if b == b'"' {
+				let end = self.pos + 1
+				if hasEscape {
+					if self.pos > chunkStart {
+						sb.Append(self.src.Slice(chunkStart, self.pos))
+					}
+					self.pos = end
+					self.column += 1
+					return .Ok(Token{
+						kind: .Str
+						start: start
+						end: end
+						line: line
+						column: col
+						text: sb.Build()
+						hasText: true
+					})
+				}
+				let plain = self.src.Slice(contentStart, self.pos)
+				self.pos = end
+				self.column += 1
+				return .Ok(Token{
+					kind: .Str
+					start: start
+					end: end
+					line: line
+					column: col
+					text: plain
+					hasText: true
+				})
+			}
+			if b == b'\n' || b == b'\r' {
+				return .Err(GqlError.At(.Syntax, "unterminated string literal", line, col))
+			}
+			if b < 0x20u8 && b != b'\t' {
+				return .Err(GqlError.At(.Syntax, "invalid control byte in string literal", self.line, self.column))
+			}
+			if b == b'\\' {
+				if self.pos > chunkStart {
+					sb.Append(self.src.Slice(chunkStart, self.pos))
+				}
+				hasEscape = true
+				self.pos += 1
+				self.column += 1
+				if self.pos >= self.len {
+					return .Err(GqlError.At(.Syntax, "unterminated escape sequence", line, col))
+				}
+				let esc = self.bytes[self.pos]
+				self.pos += 1
+				self.column += 1
+				match esc {
+					b'"' => sb.AppendByte(b'"')
+					b'\\' => sb.AppendByte(b'\\')
+					b'/' => sb.AppendByte(b'/')
+					b'b' => sb.AppendByte(8u8)
+					b'f' => sb.AppendByte(12u8)
+					b'n' => sb.AppendByte(b'\n')
+					b'r' => sb.AppendByte(b'\r')
+					b't' => sb.AppendByte(b'\t')
+					b'u' => {
+						let cp = try self.ReadUnicodeEscape(self.line, self.column)
+						AppendUtf8Codepoint(sb, cp)
+					}
+					_ => return .Err(GqlError.At(.Syntax, "invalid escape sequence", self.line, self.column))
+				}
+				chunkStart = self.pos
+			} else {
+				self.pos += 1
+				self.column += 1
+			}
+		}
+		.Err(GqlError.At(.Syntax, "unterminated string literal", line, col))
+	}
+}

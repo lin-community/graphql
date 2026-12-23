@@ -1,0 +1,87 @@
+# graphql
+
+零依赖纯 [Lin](https://github.com/linlang-dev/lin)（`>=0.20.0`）Sans-IO GraphQL（October 2021）词法器、扁平 Arena 解析器、片段展开防 DoS 校验器与不可变 Schema 执行器。
+
+## 核心特性
+
+- **零拷贝词法器**：完整支持注释、逗号、BOM、CRLF/LF、数字字面量（禁止前导零）、字符串转义（`\uXXXX`、代理对、`\u{...}`）以及遵循规范缩进裁剪的块字符串（`"""..."""`），严格拒绝 NUL 与非法控制字节。
+- **扁平 Arena AST**：操作、片段、选择集、输入值、参数、指令与变量定义全部存入扁平 `List` 池并通过 `NodeId = I32` 索引连接，杜绝值类型递归枚举。
+- **片段展开后防 DoS 校验**：先执行全片段三色 DFS 环检测（返回 `.CycleDetected`），再在**命名片段展开之后**严格计数并拦截 `maxBytes`、`maxDepth`、`maxNodes`、`maxAliases` 与 `maxComplexity`。
+- **不可变 Schema 执行器**：`Schema.Execute` 以只读 `self` 运行且零锁竞争，支持查询、变更、变量默认值与非空校验、别名、内联与命名片段、`@include`/`@skip`、`__typename`、嵌套 JSON 选择集投影以及标准 `{ "data": ..., "errors": [...] }` 信封输出。
+
+## 快速上手
+
+```lin
+import graphql
+
+fun ResolvePing(argsJson: String, parentJson: String) -> String ! graphql.GqlError {
+	_ = argsJson
+	_ = parentJson
+	.Ok("\"pong\"")
+}
+
+fun ResolveUser(argsJson: String, parentJson: String) -> String ! graphql.GqlError {
+	_ = argsJson
+	_ = parentJson
+	.Ok("{\"id\":1,\"name\":\"Alice\",\"role\":\"admin\"}")
+}
+
+fun RunExample() -> String {
+	var schema = graphql.Schema.New()
+	schema.AddQueryField("ping", 1, ResolvePing)
+	schema.AddQueryField("user", 5, ResolveUser)
+
+	let req = graphql.GraphQlRequest{
+		query: "query Get($show: Boolean = true) { ping account: user(id: 1) @include(if: $show) { id name } }"
+		operationName: "Get"
+		variablesJson: "{\"show\":true}"
+	}
+	let resp = schema.Execute(req, graphql.GqlLimits.Default())
+	resp.ToJson()
+}
+```
+
+## 独立解析与校验
+
+```lin
+let limits = graphql.GqlLimits{
+	maxBytes: 262144
+	maxDepth: 16
+	maxNodes: 4096
+	maxAliases: 32
+	maxComplexity: 500
+}
+match graphql.ParseDocument("{ ping }", limits) {
+	.Ok(doc) => doc.NodeCount()
+	.Err(err) => panic(err.ToString())
+}
+```
+
+## 安全不变式
+
+1. **片段循环检测**：自循环（`A -> A`）、间接循环（`A -> B -> C -> A`）及未被引用的孤立循环片段均返回 `GqlErrorKind.CycleDetected`。
+2. **展开后硬预算**：`maxDepth`、`maxNodes`、`maxAliases`、`maxComplexity` 全部在片段展开视图上严格计数，阻断隐藏在片段内的深度炸弹、别名放大攻击（`...Frag ...Frag ...Frag`）及指数级片段膨胀炸弹（`F0 -> ...F1 ...F1`），统一快速返回 `GqlErrorKind.LimitExceeded`。
+3. **复杂度下限钳制**：注册的负复杂度会被钳制为 `0`，防止抵消重字段开销绕过预算。
+4. **分配前拦截**：`maxBytes` 与语法嵌套/节点上限在写入 Arena 之前完成校验。
+
+## Performance Baselines
+
+在 `lin 0.20.2`（`aarch64-macos`，`warmup=50ms`）下实跑 `lin bench . --samples 5 --time 200ms`：
+
+| 基准测试 | Median | +/- | 吞吐量 | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchLexSmallQuery` | `6.3 us` | `3.6%` | `4.1 MB/s` | `1.2 KB` | `3` |
+| `BenchParseMediumQuery` | `70.1 us` | `2.5%` | `2.1 MB/s` | `7.6 KB` | `42` |
+| `BenchValidateFragmentQuery` | `12.6 us` | `17.8%` | `17.5 MB/s` | `577 B` | `7` |
+| `BenchExecuteQuery5Fields` | `53.7 us` | `13.4%` | `-` | `4.1 KB` | `26` |
+
+## Known Limitations
+
+- 仅支持同步字段解析器（不含异步 DataLoader 批处理调度与 `graphql-ws` 订阅推送）。
+- 执行 `subscription` 操作时返回结构化 `Validation` 错误。
+- 不含 GraphQL Schema SDL 解析、`__schema`/`__type` 自省与 Federation 联邦网关支持。
+- 嵌套子选择集投影直接作用于根解析器返回的 JSON 文档，不会逐层触发嵌套字段解析器回调。
+
+## 许可证
+
+[Apache-2.0](LICENSE)

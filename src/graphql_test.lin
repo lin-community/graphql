@@ -1,0 +1,600 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.json
+import std.testing
+
+fun ResolvePing(argsJson: String, parentJson: String) -> String ! GqlError {
+	_ = argsJson
+	_ = parentJson
+	.Ok("\"pong\"")
+}
+
+fun ResolveUser(argsJson: String, parentJson: String) -> String ! GqlError {
+	_ = parentJson
+	match json.Parse(argsJson) {
+		.Ok(v) => {
+			var idStr = "0"
+			match v {
+				.Obj(m) => {
+					match m.Get("id") {
+						.Some(idv) => {
+							idStr = idv.Stringify()
+						}
+						.None => .()
+					}
+				}
+				_ => .()
+			}
+			.Ok("{\"id\":" + idStr + ",\"name\":\"Alice\",\"role\":\"admin\",\"profile\":{\"bio\":\"Lin dev\",\"secret\":\"hidden\"}}")
+		}
+		.Err(e) => .Err(GqlError.New(.Execution, e.ToString()))
+	}
+}
+
+fun ResolvePosts(argsJson: String, parentJson: String) -> String ! GqlError {
+	_ = argsJson
+	_ = parentJson
+	.Ok("[{\"id\":1,\"title\":\"Hello\"},{\"id\":2,\"title\":\"GraphQL\"}]")
+}
+
+fun ResolveHeavy(argsJson: String, parentJson: String) -> String ! GqlError {
+	_ = argsJson
+	_ = parentJson
+	.Ok("\"ok\"")
+}
+
+fun ResolveItem(argsJson: String, parentJson: String) -> String ! GqlError {
+	_ = argsJson
+	_ = parentJson
+	.Ok("{\"id\":1}")
+}
+
+fun ResolveBoom(argsJson: String, parentJson: String) -> String ! GqlError {
+	_ = argsJson
+	_ = parentJson
+	.Err(GqlError.New(.Execution, "resolver failure"))
+}
+
+fun ResolveNegCost(argsJson: String, parentJson: String) -> String ! GqlError {
+	_ = argsJson
+	_ = parentJson
+	.Ok("1")
+}
+
+fun ResolveCreateUser(argsJson: String, parentJson: String) -> String ! GqlError {
+	_ = parentJson
+	.Ok("{\"created\":true,\"args\":" + argsJson + "}")
+}
+
+fun ResolveDeleteUser(argsJson: String, parentJson: String) -> String ! GqlError {
+	_ = argsJson
+	_ = parentJson
+	.Ok("true")
+}
+
+fun MakeTestSchema() -> Schema {
+	var s = Schema.New()
+	s.AddQueryField("ping", 1, ResolvePing)
+	s.AddQueryField("user", 5, ResolveUser)
+	s.AddQueryField("posts", 10, ResolvePosts)
+	s.AddQueryField("heavy", 250, ResolveHeavy)
+	s.AddQueryField("item", 2, ResolveItem)
+	s.AddQueryField("boom", 1, ResolveBoom)
+	s.AddQueryField("negCost", -50, ResolveNegCost)
+	s.AddMutationField("createUser", 8, ResolveCreateUser)
+	s.AddMutationField("deleteUser", 4, ResolveDeleteUser)
+	s
+}
+
+fun ExpectTrue(t: ^testing.Test, cond: Bool) {
+	t.Equal(cond, true)
+}
+
+fun AssertErrorKind(res: Document ! GqlError, expected: GqlErrorKind, t: ^testing.Test) {
+	match res {
+		.Ok(_) => t.Fail("expected error " + expected.ToString() + ", got Ok")
+		.Err(e) => ExpectTrue(t, e.kind == expected)
+	}
+}
+
+fun AssertOkDoc(res: Document ! GqlError, t: ^testing.Test) -> Document {
+	match res {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("expected Ok document, got " + e.ToString())
+			Document.New()
+		}
+	}
+}
+
+fun ParseJsonObj(raw: String, t: ^testing.Test) -> Map[String, json.JsonValue] {
+	match json.Parse(raw) {
+		.Ok(v) => match v {
+			.Obj(m) => m
+			_ => {
+				t.Fail("expected JSON object: " + raw)
+				Map.New()
+			}
+		}
+		.Err(e) => {
+			t.Fail("invalid JSON: " + e.ToString() + " raw=" + raw)
+			Map.New()
+		}
+	}
+}
+
+// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-061 and #ISSUE-069 (place concurrent --race test first with Channel token gate)
+@Test
+fun TestConcurrentSchemaExecuteRace(t: ^testing.Test) {
+	let schema = MakeTestSchema()
+	let limits = GqlLimits.Default()
+	let gate = Channel[I64].New(4)
+	for g in 0..4 {
+		_ = gate.TrySend(g)
+	}
+	let q1 = "query Get($id: Int!) { user(id: $id) { ...U } ping } fragment U on User { id name }"
+	let q2 = "{ __typename a: ping b: posts { id title } }"
+	let q3 = "mutation M { createUser(name: \"Bob\") { created } }"
+	let q4 = "fragment C on Query { ...C } { ...C }"
+
+	let h1 = spawn {
+		var ok = 0
+		for i in 0..200 {
+			let tok = <-gate ?? 0
+			let r = schema.Execute(GraphQlRequest{
+				query: q1
+				operationName: "Get"
+				variablesJson: "{\"id\":" + i.ToString() + "}"
+			}, limits)
+			if r.errors.Len() == 0 && r.ToJson().Contains("\"Alice\"") {
+				ok += 1
+			}
+			_ = gate <- tok
+		}
+		ok
+	}
+	let h2 = spawn {
+		var ok = 0
+		for _ in 0..200 {
+			let tok = <-gate ?? 0
+			let r = schema.Execute(GraphQlRequest{ query: q2 }, limits)
+			if r.errors.Len() == 0 && r.ToJson().Contains("\"Query\"") {
+				ok += 1
+			}
+			_ = gate <- tok
+		}
+		ok
+	}
+	let h3 = spawn {
+		var ok = 0
+		for _ in 0..200 {
+			let tok = <-gate ?? 0
+			let r = schema.Execute(GraphQlRequest{ query: q3 }, limits)
+			if r.errors.Len() == 0 && r.ToJson().Contains("\"created\":true") {
+				ok += 1
+			}
+			_ = gate <- tok
+		}
+		ok
+	}
+	let h4 = spawn {
+		var rejected = 0
+		for _ in 0..200 {
+			let tok = <-gate ?? 0
+			let r = schema.Execute(GraphQlRequest{ query: q4 }, limits)
+			if r.errors.Len() == 1 && r.errors[0].kind == .CycleDetected {
+				rejected += 1
+			}
+			_ = gate <- tok
+		}
+		rejected
+	}
+
+	t.Equal(h1.Join(), 200)
+	t.Equal(h2.Join(), 200)
+	t.Equal(h3.Join(), 200)
+	t.Equal(h4.Join(), 200)
+}
+
+@Test
+fun TestQueryMutationVariablesAndEnvelope(t: ^testing.Test) {
+	let schema = MakeTestSchema()
+	let limits = GqlLimits.Default()
+	let q = """
+		# leading comment with commas, CRLF tolerated
+		query FetchUser($id: Int!, $withBio: Boolean = false) {
+			__typename
+			account: user(id: $id) {
+				id
+				name
+				profile @include(if: $withBio) {
+					bio
+				}
+			}
+			ping
+		}
+		"""
+	let r1 = schema.Execute(GraphQlRequest{
+		query: q
+		operationName: "FetchUser"
+		variablesJson: "{\"id\":42,\"withBio\":true}"
+	}, limits)
+	t.Equal(r1.errors.Len(), 0)
+	let env1 = r1.ToJson()
+	let obj1 = ParseJsonObj(env1, t)
+	match obj1.Get("errors") {
+		.Some(_) => t.Fail("expected no errors key in success envelope")
+		.None => .()
+	}
+	ExpectTrue(t, env1.Contains("\"__typename\":\"Query\""))
+	ExpectTrue(t, env1.Contains("\"account\":{\"id\":42,\"name\":\"Alice\",\"profile\":{\"bio\":\"Lin dev\"}}"))
+	ExpectTrue(t, !env1.Contains("secret"))
+
+	let r2 = schema.Execute(GraphQlRequest{ query: q; operationName: "FetchUser"; variablesJson: "{\"id\":7}" }, limits)
+	t.Equal(r2.errors.Len(), 0)
+	let env2 = r2.ToJson()
+	ExpectTrue(t, !env2.Contains("profile"))
+	ExpectTrue(t, env2.Contains("\"id\":7"))
+
+	let rm = schema.Execute(GraphQlRequest{
+		query: "mutation Create($n: String!) { first: createUser(name: $n) { created args } ok: deleteUser @skip(if: false) }"
+		variablesJson: "{\"n\":\"Zoe\"}"
+	}, limits)
+	t.Equal(rm.errors.Len(), 0)
+	ExpectTrue(t, rm.ToJson().Contains("\"ok\":true"))
+	ExpectTrue(t, rm.ToJson().Contains("\"Zoe\""))
+}
+
+@Test
+fun TestInlineAndNamedFragmentsProjection(t: ^testing.Test) {
+	let schema = MakeTestSchema()
+	let limits = GqlLimits.Default()
+	let q = """
+		query GetAll {
+			user(id: 9) {
+				...UserCore
+				... on User {
+					role
+				}
+			}
+			... on Query {
+				posts {
+					...PostFields
+				}
+			}
+			... on Mutation {
+				createUser { created }
+			}
+		}
+		fragment UserCore on User { id name }
+		fragment PostFields on Post { title }
+		"""
+	let resp = schema.Execute(GraphQlRequest{ query: q }, limits)
+	t.Equal(resp.errors.Len(), 0)
+	let j = resp.ToJson()
+	ExpectTrue(t, j.Contains("\"user\":{\"id\":9,\"name\":\"Alice\",\"role\":\"admin\"}"))
+	ExpectTrue(t, j.Contains("\"posts\":[{\"title\":\"Hello\"},{\"title\":\"GraphQL\"}]"))
+	ExpectTrue(t, !j.Contains("createUser"))
+}
+
+@Test
+fun TestPartialErrorAndUnknownFieldEnvelope(t: ^testing.Test) {
+	let schema = MakeTestSchema()
+	let resp = schema.Execute(GraphQlRequest{ query: "{ ping boom missing }" }, GqlLimits.Default())
+	t.Equal(resp.errors.Len(), 2)
+	let j = resp.ToJson()
+	let obj = ParseJsonObj(j, t)
+	match obj.Get("data") {
+		.Some(_) => .()
+		.None => t.Fail("missing data field")
+	}
+	match obj.Get("errors") {
+		.Some(ev) => match ev {
+			.Arr(list) => t.Equal(list.Len(), 2)
+			_ => t.Fail("errors must be array")
+		}
+		.None => t.Fail("missing errors field")
+	}
+	ExpectTrue(t, j.Contains("\"ping\":\"pong\""))
+	ExpectTrue(t, j.Contains("\"boom\":null"))
+	ExpectTrue(t, j.Contains("\"missing\":null"))
+}
+
+@Test
+fun TestVariablesMissingAndDefaultsAndMultiOps(t: ^testing.Test) {
+	let schema = MakeTestSchema()
+	let limits = GqlLimits.Default()
+	let q = "query A($id: Int!) { user(id: $id) { id } } query B { ping }"
+	let rNoOp = schema.Execute(GraphQlRequest{ query: q }, limits)
+	t.Equal(rNoOp.errors.Len(), 1)
+	ExpectTrue(t, rNoOp.errors[0].kind == .Validation)
+
+	let rMissVar = schema.Execute(GraphQlRequest{ query: q; operationName: "A" }, limits)
+	t.Equal(rMissVar.errors.Len(), 1)
+	ExpectTrue(t, rMissVar.errors[0].kind == .Validation)
+
+	let rOkB = schema.Execute(GraphQlRequest{ query: q; operationName: "B" }, limits)
+	t.Equal(rOkB.errors.Len(), 0)
+	t.Equal(rOkB.ToJson(), "{\"data\":{\"ping\":\"pong\"}}")
+
+	let rSub = schema.Execute(GraphQlRequest{ query: "subscription S { ping }" }, limits)
+	t.Equal(rSub.errors.Len(), 1)
+	ExpectTrue(t, rSub.errors[0].kind == .Validation)
+}
+
+@Test
+fun TestLexerEscapesBlockStringsAndBomCrlf(t: ^testing.Test) {
+	let src = "﻿{ a: user(note: \"hi\\n\\u4E2D\\uD83D\\uDE00\", block: \"\"\"\r\n    line1\r\n      line2\r\n    \\\"\"\"end\r\n    \"\"\") { id } }"
+	let doc = AssertOkDoc(ParseDocument(src, GqlLimits.Default()), t)
+	t.Equal(doc.OperationCount(), 1)
+	ExpectTrue(t, doc.NodeCount() > 0)
+	var foundBlock = false
+	var foundNote = false
+	for i in 0..doc.values.Len() {
+		let v = doc.values[i]
+		match v.kind {
+			.Str => {
+				if v.text == "hi\n中😀" {
+					foundNote = true
+				}
+				if v.text == "line1\n  line2\n\"\"\"end" {
+					foundBlock = true
+				}
+			}
+			_ => .()
+		}
+	}
+	ExpectTrue(t, foundNote)
+	ExpectTrue(t, foundBlock)
+}
+
+@Test
+fun TestAdversarialNestingDirectAndViaFragments(t: ^testing.Test) {
+	let limits = GqlLimits.Default()
+	// Build exact 16-level nested query (must pass)
+	let sb16 = StringBuilder.WithCapacity(128)
+	for i in 1..17 {
+		sb16.Append("{ f")
+		sb16.Append(i.ToString())
+		sb16.Append(" ")
+	}
+	for _ in 1..17 {
+		sb16.Append("}")
+	}
+	let d16 = AssertOkDoc(ParseDocument(sb16.Build(), limits), t)
+	t.Equal(d16.OperationCount(), 1)
+
+	// Build 17-level direct nested query (must fail LimitExceeded)
+	let sb17 = StringBuilder.WithCapacity(128)
+	for i in 1..18 {
+		sb17.Append("{ f")
+		sb17.Append(i.ToString())
+		sb17.Append(" ")
+	}
+	for _ in 1..18 {
+		sb17.Append("}")
+	}
+	AssertErrorKind(ParseDocument(sb17.Build(), limits), .LimitExceeded, t)
+
+	// 17-level indirect nesting via fragment spread: parse depth is max(7, 10) = 10, expanded depth = 17
+	let indirect = """
+		query DeepViaFrag {
+			a1 { a2 { a3 { a4 { a5 { a6 { a7 { ...TenMore } } } } } } }
+		}
+		fragment TenMore on Query {
+			b1 { b2 { b3 { b4 { b5 { b6 { b7 { b8 { b9 { b10 } } } } } } } } }
+		}
+		"""
+	AssertErrorKind(ParseDocument(indirect, limits), .LimitExceeded, t)
+
+	// Exact 16-level indirect nesting via fragment spread must pass (7 + 9 = 16)
+	let indirectOk = """
+		query ExactViaFrag {
+			a1 { a2 { a3 { a4 { a5 { a6 { a7 { ...NineMore } } } } } } }
+		}
+		fragment NineMore on Query {
+			b1 { b2 { b3 { b4 { b5 { b6 { b7 { b8 { b9 } } } } } } } }
+		}
+		"""
+	let okDoc = AssertOkDoc(ParseDocument(indirectOk, limits), t)
+	t.Equal(okDoc.FragmentCount(), 1)
+}
+
+@Test
+fun TestAdversarialFragmentCyclesAndBomb(t: ^testing.Test) {
+	let limits = GqlLimits.Default()
+	// Self-cycle
+	let selfCycle = "fragment A on Query { ...A } { ...A }"
+	AssertErrorKind(ParseDocument(selfCycle, limits), .CycleDetected, t)
+
+	// Indirect 3-node cycle
+	let indirectCycle = """
+		fragment A on Query { ...B }
+		fragment B on Query { ...C }
+		fragment C on Query { x { ...A } }
+		{ ...A }
+		"""
+	AssertErrorKind(ParseDocument(indirectCycle, limits), .CycleDetected, t)
+
+	// Unused fragment cycle must also be detected
+	let unusedCycle = "fragment X on Query { ...Y } fragment Y on Query { ...X } { ping }"
+	AssertErrorKind(ParseDocument(unusedCycle, limits), .CycleDetected, t)
+
+	// Exponential fragment expansion bomb (2^20 nodes if expanded naively)
+	let sb = StringBuilder.WithCapacity(512)
+	sb.Append("{ ...F0 }\n")
+	for i in 0..20 {
+		sb.Append("fragment F")
+		sb.Append(i.ToString())
+		sb.Append(" on Query { ...F")
+		sb.Append((i + 1).ToString())
+		sb.Append(" ...F")
+		sb.Append((i + 1).ToString())
+		sb.Append(" }\n")
+	}
+	sb.Append("fragment F20 on Query { ping }\n")
+	AssertErrorKind(ParseDocument(sb.Build(), limits), .LimitExceeded, t)
+}
+
+@Test
+fun TestAdversarialAliasAmplification(t: ^testing.Test) {
+	let limits = GqlLimits.Default()
+	// 32 direct aliases pass
+	let sb32 = StringBuilder.WithCapacity(256)
+	sb32.Append("{ ")
+	for i in 0..32 {
+		sb32.Append("a")
+		sb32.Append(i.ToString())
+		sb32.Append(": ping ")
+	}
+	sb32.Append("}")
+	_ = AssertOkDoc(ParseDocument(sb32.Build(), limits), t)
+
+	// 33 direct aliases fail
+	let sb33 = StringBuilder.WithCapacity(256)
+	sb33.Append("{ ")
+	for i in 0..33 {
+		sb33.Append("a")
+		sb33.Append(i.ToString())
+		sb33.Append(": ping ")
+	}
+	sb33.Append("}")
+	AssertErrorKind(ParseDocument(sb33.Build(), limits), .LimitExceeded, t)
+
+	// 33 aliases amplified via 3 spreads of an 11-alias fragment (syntax aliases = 11!)
+	let amp = """
+		fragment Eleven on Query {
+			a1: ping a2: ping a3: ping a4: ping a5: ping
+			a6: ping a7: ping a8: ping a9: ping a10: ping a11: ping
+		}
+		{ ...Eleven ...Eleven ...Eleven }
+		"""
+	AssertErrorKind(ParseDocument(amp, limits), .LimitExceeded, t)
+	let schema = MakeTestSchema()
+	let resp = schema.Execute(GraphQlRequest{ query: amp }, limits)
+	t.Equal(resp.errors.Len(), 1)
+	ExpectTrue(t, resp.errors[0].kind == .LimitExceeded)
+}
+
+@Test
+fun TestAdversarialComplexityNodesAndBytes(t: ^testing.Test) {
+	let schema = MakeTestSchema()
+	let limits = GqlLimits.Default()
+
+	// Exact complexity boundary: 2 * 250 = 500 passes; 2 * 250 + 1 = 501 fails
+	let c500 = schema.Execute(GraphQlRequest{ query: "{ h1: heavy h2: heavy }" }, limits)
+	t.Equal(c500.errors.Len(), 0)
+
+	let c501 = schema.Execute(GraphQlRequest{ query: "{ h1: heavy h2: heavy ping }" }, limits)
+	t.Equal(c501.errors.Len(), 1)
+	ExpectTrue(t, c501.errors[0].kind == .LimitExceeded)
+
+	// Complexity amplified via fragment spread
+	let cFrag = "fragment H on Query { h1: heavy } { ...H ...H ...H }"
+	let rFrag = schema.Execute(GraphQlRequest{ query: cFrag }, limits)
+	t.Equal(rFrag.errors.Len(), 1)
+	ExpectTrue(t, rFrag.errors[0].kind == .LimitExceeded)
+
+	// Negative complexity is clamped to 0 (cannot offset heavy fields)
+	let negBypass = schema.Execute(GraphQlRequest{ query: "{ h1: heavy h2: heavy negCost ping }" }, limits)
+	t.Equal(negBypass.errors.Len(), 1)
+	ExpectTrue(t, negBypass.errors[0].kind == .LimitExceeded)
+
+	// maxBytes exact boundary
+	let tiny = "{ a }"
+	AssertErrorKind(ParseDocument(tiny, GqlLimits{ maxBytes: 4 }), .LimitExceeded, t)
+	_ = AssertOkDoc(ParseDocument(tiny, GqlLimits{ maxBytes: 5 }), t)
+
+	// maxNodes boundary
+	AssertErrorKind(ParseDocument("{ a b c }", GqlLimits{ maxNodes: 3 }), .LimitExceeded, t)
+	_ = AssertOkDoc(ParseDocument("{ a b c }", GqlLimits{ maxNodes: 4 }), t)
+}
+
+@Test
+fun TestAdversarialStringsNullAndMalformedSyntax(t: ^testing.Test) {
+	let limits = GqlLimits.Default()
+	AssertErrorKind(ParseDocument("{ a(s: \"unclosed) }", limits), .Syntax, t)
+	AssertErrorKind(ParseDocument("{ a(s: \"line\nbreak\") }", limits), .Syntax, t)
+	AssertErrorKind(ParseDocument("{ a(s: \"\"\"unclosed block) }", limits), .Syntax, t)
+	AssertErrorKind(ParseDocument("{ a\0 b }", limits), .Syntax, t)
+	AssertErrorKind(ParseDocument("{ a(s: \"bad\\q\") }", limits), .Syntax, t)
+	AssertErrorKind(ParseDocument("{ a(s: \"\\uD800\") }", limits), .Syntax, t)
+	AssertErrorKind(ParseDocument("{ a(n: 01) }", limits), .Syntax, t)
+	AssertErrorKind(ParseDocument("{ a(n: 1.) }", limits), .Syntax, t)
+	AssertErrorKind(ParseDocument("{ a(n: 1e) }", limits), .Syntax, t)
+	AssertErrorKind(ParseDocument("{ a(o: { k: 1 k: 2 }) }", limits), .Syntax, t)
+	AssertErrorKind(ParseDocument("fragment on on Query { a }", limits), .Syntax, t)
+	AssertErrorKind(ParseDocument("{ }", limits), .Syntax, t)
+	AssertErrorKind(ParseDocument("", limits), .Syntax, t)
+	AssertErrorKind(ParseDocument("{ ...Missing }", limits), .Validation, t)
+	AssertErrorKind(ParseDocument("{ a @skip(if: 123) }", limits), .Validation, t)
+	AssertErrorKind(ParseDocument("{ a @include }", limits), .Validation, t)
+}
+
+@Test
+fun TestFuzz500MalformedInputsZeroPanic(t: ^testing.Test) {
+	let schema = MakeTestSchema()
+	let limits = GqlLimits{
+		maxBytes: 1024
+		maxDepth: 16
+		maxNodes: 256
+		maxAliases: 32
+		maxComplexity: 500
+	}
+	let alphabet: Slice[U8] = b"{}()[]$:@!=.,\"\\\n\r\t#abc1230-_ \x00"
+	var seed: U64 = 0x9E3779B97F4A7C15u64
+	var handled = 0
+	for i in 0..500 {
+		seed = seed * 6364136223846793005u64 + 1442695040888963407u64
+		let length = ((seed >> 32) % 96u64) as I64 + 1
+		let sb = StringBuilder.WithCapacity(length)
+		if i % 5 == 0 {
+			sb.Append("fragment A on Q { ...A ")
+		} else if i % 5 == 1 {
+			sb.Append("query($x: Int!){ ")
+		} else if i % 5 == 2 {
+			sb.Append("{ a(s: \"\"\"")
+		}
+		for _ in 0..length {
+			seed = seed * 6364136223846793005u64 + 1442695040888963407u64
+			let idx = ((seed >> 40) % alphabet.Len() as U64) as I64
+			sb.AppendByte(alphabet[idx])
+		}
+		let fuzzQuery = sb.Build()
+		let resp = schema.Execute(GraphQlRequest{ query: fuzzQuery }, limits)
+		if resp.errors.Len() >= 0 && resp.ToJson().Len() > 0 {
+			handled += 1
+		}
+	}
+	t.Equal(handled, 500)
+}
+
+@Test
+fun TestAdversarialNestedInlineFragmentDepthLimit(t: ^testing.Test) {
+	// 17 nested inline fragments `{ ... { ... { a } } }` must hit maxDepth=16 and return LimitExceeded.
+	let sb = StringBuilder.New()
+	sb.Append("{ ")
+	for _ in 0..16 {
+		sb.Append("... { ")
+	}
+	sb.Append("a ")
+	for _ in 0..16 {
+		sb.Append("} ")
+	}
+	sb.Append("}")
+	let deepInline = sb.Build()
+	AssertErrorKind(ParseDocument(deepInline, GqlLimits{ maxDepth: 16 }), .LimitExceeded, t)
+
+	// 16 total levels (1 root + 15 inline fragments) stays within maxDepth=16.
+	let okSb = StringBuilder.New()
+	okSb.Append("{ ")
+	for _ in 0..15 {
+		okSb.Append("... { ")
+	}
+	okSb.Append("a ")
+	for _ in 0..15 {
+		okSb.Append("} ")
+	}
+	okSb.Append("}")
+	_ = AssertOkDoc(ParseDocument(okSb.Build(), GqlLimits{ maxDepth: 16 }), t)
+}

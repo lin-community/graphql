@@ -1,0 +1,200 @@
+//! Flat-arena AST representation for GraphQL executable documents.
+//! Avoids recursive value enums by linking nodes through `NodeId = I32` indices.
+
+/// Index into one of `Document`'s flat arena lists, or `NO_NODE` when absent.
+pub type NodeId = I32
+
+/// Sentinel index representing an absent arena child or sibling link.
+pub const NO_NODE: NodeId = -1i32
+
+/// Executable GraphQL operation kind.
+pub enum OperationKind {
+	Query
+	Mutation
+	Subscription
+}
+
+def OperationKind: Eq {
+	pub fun Eq(self, other: OperationKind) -> Bool {
+		match self {
+			.Query => match other {
+				.Query => true
+				_ => false
+			}
+			.Mutation => match other {
+				.Mutation => true
+				_ => false
+			}
+			.Subscription => match other {
+				.Subscription => true
+				_ => false
+			}
+		}
+	}
+}
+
+def OperationKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Query => "Query"
+			.Mutation => "Mutation"
+			.Subscription => "Subscription"
+		}
+	}
+}
+
+/// GraphQL input value literal or variable reference kind.
+pub enum ValueKind {
+	Null
+	Int
+	Float
+	Str
+	Bool
+	Enum
+	Variable
+	ListVal
+	ObjectVal
+}
+
+/// Flat arena node representing a GraphQL input value (or object field entry via `key`).
+pub struct AstValue {
+	pub kind: ValueKind
+	pub key: String = ""
+	pub text: String = ""
+	pub intVal: I64 = 0
+	pub floatVal: F64 = 0.0
+	pub boolVal: Bool = false
+	pub firstChild: NodeId = NO_NODE
+	pub nextSibling: NodeId = NO_NODE
+	pub childCount: I32 = 0i32
+	pub line: I64 = 0
+	pub column: I64 = 0
+}
+
+/// Argument attached to a field or directive, referencing a value in `Document.values`.
+pub struct Argument {
+	pub name: String
+	pub valueId: NodeId
+	pub line: I64 = 0
+	pub column: I64 = 0
+}
+
+/// Directive attached to an operation, fragment, or selection node.
+pub struct Directive {
+	pub name: String
+	pub argsStart: I32 = 0i32
+	pub argsCount: I32 = 0i32
+	pub line: I64 = 0
+	pub column: I64 = 0
+}
+
+/// Selection set item kind.
+pub enum SelectionKind {
+	Field
+	InlineFragment
+	FragmentSpread
+}
+
+/// Flat arena node representing a field, inline fragment, or named fragment spread.
+pub struct SelectionNode {
+	pub kind: SelectionKind
+	pub name: String = ""
+	pub alias: String = ""
+	pub typeCondition: String = ""
+	pub argsStart: I32 = 0i32
+	pub argsCount: I32 = 0i32
+	pub dirsStart: I32 = 0i32
+	pub dirsCount: I32 = 0i32
+	pub firstChild: NodeId = NO_NODE
+	pub nextSibling: NodeId = NO_NODE
+	pub childCount: I32 = 0i32
+	pub line: I64 = 0
+	pub column: I64 = 0
+}
+
+/// Variable definition attached to an executable operation.
+pub struct VariableDef {
+	pub name: String
+	pub typeName: String
+	pub isNonNull: Bool = false
+	pub defaultValueId: NodeId = NO_NODE
+	pub line: I64 = 0
+	pub column: I64 = 0
+}
+
+/// Top-level executable operation (`query`, `mutation`, or `subscription`).
+pub struct OperationDef {
+	pub kind: OperationKind
+	pub name: String = ""
+	pub varsStart: I32 = 0i32
+	pub varsCount: I32 = 0i32
+	pub dirsStart: I32 = 0i32
+	pub dirsCount: I32 = 0i32
+	pub selectionRoot: NodeId = NO_NODE
+	pub line: I64 = 0
+	pub column: I64 = 0
+}
+
+/// Top-level named fragment definition (`fragment Name on Type { ... }`).
+pub struct FragmentDef {
+	pub name: String
+	pub typeCondition: String
+	pub dirsStart: I32 = 0i32
+	pub dirsCount: I32 = 0i32
+	pub selectionRoot: NodeId = NO_NODE
+	pub line: I64 = 0
+	pub column: I64 = 0
+}
+
+/// Parsed GraphQL executable document stored in flat arenas.
+pub struct Document {
+	pub operations: List[OperationDef]
+	pub fragments: List[FragmentDef]
+	pub fragmentIndex: Map[String, I32]
+	pub selections: List[SelectionNode]
+	pub values: List[AstValue]
+	pub arguments: List[Argument]
+	pub directives: List[Directive]
+	pub varDefs: List[VariableDef]
+	pub nodeCount: I64 = 0
+}
+
+def Document {
+	/// Allocates an empty flat-arena document.
+	pub fun New() -> Document {
+		Document{
+			operations: List.New()
+			fragments: List.New()
+			fragmentIndex: Map.New()
+			selections: List.New()
+			values: List.New()
+			arguments: List.New()
+			directives: List.New()
+			varDefs: List.New()
+			nodeCount: 0
+		}
+	}
+
+	/// Returns the number of executable operations in this document.
+	@NoGC
+	pub fun OperationCount(self) -> I64 {
+		self.operations.Len()
+	}
+
+	/// Returns the number of named fragment definitions in this document.
+	@NoGC
+	pub fun FragmentCount(self) -> I64 {
+		self.fragments.Len()
+	}
+
+	/// Returns the total AST node count recorded during parsing.
+	@NoGC
+	pub fun NodeCount(self) -> I64 {
+		self.nodeCount
+	}
+
+	/// Looks up a fragment definition index by name in O(1).
+	pub fun FindFragment(self, name: String) -> ?I32 {
+		self.fragmentIndex.Get(name)
+	}
+}

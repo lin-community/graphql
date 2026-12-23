@@ -1,0 +1,276 @@
+//! Recursive-descent GraphQL (October 2021) parser populating flat arena tables.
+
+struct Parser {
+	lex: Lexer
+	cur: Token
+	doc: Document
+	limits: GqlLimits
+}
+
+struct RangeSlice {
+	start: I32
+	count: I32
+}
+
+struct TypeRefInfo {
+	name: String
+	isNonNull: Bool
+}
+
+struct SelSetInfo {
+	root: NodeId
+	count: I32
+}
+
+def Parser {
+	fun Advance(var self) -> Token ! GqlError {
+		let prev = self.cur
+		self.cur = try self.lex.NextToken()
+		.Ok(prev)
+	}
+
+	fun CurText(self) -> String {
+		self.lex.TokenText(self.cur)
+	}
+
+	fun BumpNodes(var self, line: I64, col: I64) -> Unit ! GqlError {
+		if self.doc.nodeCount >= self.limits.maxNodes {
+			return .Err(GqlError.At(.LimitExceeded, "document exceeds maxNodes", line, col))
+		}
+		self.doc.nodeCount += 1
+		.Ok(.())
+	}
+
+	fun CheckDepth(self, depth: I64, line: I64, col: I64) -> Unit ! GqlError {
+		if depth > self.limits.maxDepth {
+			return .Err(GqlError.At(.LimitExceeded, "nesting exceeds maxDepth", line, col))
+		}
+		.Ok(.())
+	}
+
+	fun ExpectKind(var self, kind: TokenKind, msg: String) -> Token ! GqlError {
+		if self.cur.kind != kind {
+			return .Err(GqlError.At(.Syntax, msg, self.cur.line, self.cur.column))
+		}
+		self.Advance()
+	}
+
+	fun ExpectName(var self, msg: String) -> Token ! GqlError {
+		self.ExpectKind(.Name, msg)
+	}
+
+	fun ParseSelection(var self, depth: I64) -> NodeId ! GqlError {
+		let tok = self.cur
+		try self.BumpNodes(tok.line, tok.column)
+		if tok.kind == .Spread {
+			_ = try self.Advance()
+			if self.cur.kind == .Name && self.CurText() != "on" {
+				let nTok = try self.Advance()
+				let dirsRange = try self.ParseDirectives(depth)
+				let id = self.doc.selections.Len() as NodeId
+				self.doc.selections.Push(SelectionNode{
+					kind: .FragmentSpread
+					name: self.lex.TokenText(nTok)
+					dirsStart: dirsRange.start
+					dirsCount: dirsRange.count
+					line: tok.line
+					column: tok.column
+				})
+				return .Ok(id)
+			}
+			var typeCond = ""
+			if self.cur.kind == .Name && self.CurText() == "on" {
+				_ = try self.Advance()
+				let tTok = try self.ExpectName("expected type condition after 'on'")
+				typeCond = self.lex.TokenText(tTok)
+			}
+			let dirsRange = try self.ParseDirectives(depth)
+			let id = self.doc.selections.Len() as NodeId
+			self.doc.selections.Push(SelectionNode{
+				kind: .InlineFragment
+				typeCondition: typeCond
+				dirsStart: dirsRange.start
+				dirsCount: dirsRange.count
+				line: tok.line
+				column: tok.column
+			})
+			let subInfo = try self.ParseSelectionSet(depth + 1)
+			var node = self.doc.selections[id as I64]
+			node.firstChild = subInfo.root
+			node.childCount = subInfo.count
+			self.doc.selections.Set(id as I64, node)
+			return .Ok(id)
+		}
+
+		let firstTok = try self.ExpectName("expected field name or '...'")
+		var alias = ""
+		var fieldName = self.lex.TokenText(firstTok)
+		if self.cur.kind == .Colon {
+			_ = try self.Advance()
+			alias = fieldName
+			let realTok = try self.ExpectName("expected field name after alias ':'")
+			fieldName = self.lex.TokenText(realTok)
+		}
+		let argsRange = try self.ParseArguments(depth)
+		let dirsRange = try self.ParseDirectives(depth)
+		let id = self.doc.selections.Len() as NodeId
+		self.doc.selections.Push(SelectionNode{
+			kind: .Field
+			name: fieldName
+			alias: alias
+			argsStart: argsRange.start
+			argsCount: argsRange.count
+			dirsStart: dirsRange.start
+			dirsCount: dirsRange.count
+			line: firstTok.line
+			column: firstTok.column
+		})
+		if self.cur.kind == .LBrace {
+			let subInfo = try self.ParseSelectionSet(depth + 1)
+			var node = self.doc.selections[id as I64]
+			node.firstChild = subInfo.root
+			node.childCount = subInfo.count
+			self.doc.selections.Set(id as I64, node)
+		}
+		.Ok(id)
+	}
+
+	fun ParseSelectionSet(var self, depth: I64) -> SelSetInfo ! GqlError {
+		try self.CheckDepth(depth, self.cur.line, self.cur.column)
+		let openTok = try self.ExpectKind(.LBrace, "expected '{' to start selection set")
+		if self.cur.kind == .RBrace {
+			return .Err(GqlError.At(.Syntax, "selection set cannot be empty", openTok.line, openTok.column))
+		}
+		var first = NO_NODE
+		var last = NO_NODE
+		var count: I32 = 0i32
+		for self.cur.kind != .RBrace {
+			if self.cur.kind == .Eof {
+				return .Err(GqlError.At(.Syntax, "unterminated selection set", openTok.line, openTok.column))
+			}
+			let selId = try self.ParseSelection(depth)
+			if first == NO_NODE {
+				first = selId
+			} else {
+				var prev = self.doc.selections[last as I64]
+				prev.nextSibling = selId
+				self.doc.selections.Set(last as I64, prev)
+			}
+			last = selId
+			count += 1i32
+		}
+		_ = try self.Advance()
+		.Ok(SelSetInfo{ root: first; count: count })
+	}
+
+	fun ParseFragmentDef(var self) -> Unit ! GqlError {
+		let kwTok = try self.Advance()
+		try self.BumpNodes(kwTok.line, kwTok.column)
+		let nTok = try self.ExpectName("expected fragment name")
+		let fName = self.lex.TokenText(nTok)
+		if fName == "on" {
+			return .Err(GqlError.At(.Syntax, "fragment name cannot be 'on'", nTok.line, nTok.column))
+		}
+		match self.doc.fragmentIndex.Get(fName) {
+			.Some(_) => return .Err(GqlError.At(.Validation, "duplicate fragment '" + fName + "'", nTok.line, nTok.column))
+			.None => .()
+		}
+		let onTok = try self.ExpectName("expected 'on' after fragment name")
+		if self.lex.TokenText(onTok) != "on" {
+			return .Err(GqlError.At(.Syntax, "expected 'on' after fragment name", onTok.line, onTok.column))
+		}
+		let tTok = try self.ExpectName("expected type condition after 'on'")
+		let dirsRange = try self.ParseDirectives(1)
+		let selInfo = try self.ParseSelectionSet(1)
+		let idx = self.doc.fragments.Len() as I32
+		self.doc.fragments.Push(FragmentDef{
+			name: fName
+			typeCondition: self.lex.TokenText(tTok)
+			dirsStart: dirsRange.start
+			dirsCount: dirsRange.count
+			selectionRoot: selInfo.root
+			line: kwTok.line
+			column: kwTok.column
+		})
+		self.doc.fragmentIndex.Set(fName, idx)
+		.Ok(.())
+	}
+
+	fun ParseOperationDef(var self) -> Unit ! GqlError {
+		let tok = self.cur
+		if tok.kind == .LBrace {
+			try self.BumpNodes(tok.line, tok.column)
+			let selInfo = try self.ParseSelectionSet(1)
+			self.doc.operations.Push(OperationDef{
+				kind: .Query
+				selectionRoot: selInfo.root
+				line: tok.line
+				column: tok.column
+			})
+			return .Ok(.())
+		}
+		let kwTok = try self.ExpectName("expected operation or fragment definition")
+		let kw = self.lex.TokenText(kwTok)
+		let kind = if kw == "query" {
+			OperationKind.Query
+		} else if kw == "mutation" {
+			OperationKind.Mutation
+		} else if kw == "subscription" {
+			OperationKind.Subscription
+		} else {
+			return .Err(GqlError.At(.Syntax, "unexpected keyword '" + kw + "'", kwTok.line, kwTok.column))
+		}
+		try self.BumpNodes(kwTok.line, kwTok.column)
+		var opName = ""
+		if self.cur.kind == .Name {
+			let nTok = try self.Advance()
+			opName = self.lex.TokenText(nTok)
+		}
+		let varsRange = try self.ParseVariableDefs(1)
+		let dirsRange = try self.ParseDirectives(1)
+		let selInfo = try self.ParseSelectionSet(1)
+		self.doc.operations.Push(OperationDef{
+			kind: kind
+			name: opName
+			varsStart: varsRange.start
+			varsCount: varsRange.count
+			dirsStart: dirsRange.start
+			dirsCount: dirsRange.count
+			selectionRoot: selInfo.root
+			line: kwTok.line
+			column: kwTok.column
+		})
+		.Ok(.())
+	}
+}
+
+/// Parses a GraphQL document without running post-expansion validation (internal helper).
+fun ParseDocumentRaw(query: String, limits: GqlLimits) -> Document ! GqlError {
+	var lex = try Lexer.New(query, limits)
+	let firstTok = try lex.NextToken()
+	var p = Parser{
+		lex: lex
+		cur: firstTok
+		doc: Document.New()
+		limits: limits
+	}
+	if p.cur.kind == .Eof {
+		return .Err(GqlError.At(.Syntax, "empty GraphQL document", 1, 1))
+	}
+	for p.cur.kind != .Eof {
+		if p.cur.kind == .Name && p.CurText() == "fragment" {
+			try p.ParseFragmentDef()
+		} else {
+			try p.ParseOperationDef()
+		}
+	}
+	.Ok(p.doc)
+}
+
+/// Parses and validates a GraphQL document, enforcing syntax limits, fragment cycles,
+/// and post-expansion `maxDepth`, `maxNodes`, `maxAliases`, and `maxComplexity`.
+pub fun ParseDocument(query: String, limits: GqlLimits) -> Document ! GqlError {
+	let doc = try ParseDocumentRaw(query, limits)
+	try ValidateDocument(doc, limits)
+	.Ok(doc)
+}
