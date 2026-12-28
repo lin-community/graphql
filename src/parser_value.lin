@@ -6,22 +6,30 @@ import core.math
 fun ParseIntExact(s: String) -> ?I64 {
 	let bytes = s.Bytes()
 	let n = bytes.Len()
-	if n == 0 { return .None }
+	if n == 0 {
+		return .None
+	}
 	var i: I64 = 0
 	var neg = false
 	if bytes[0] == b'-' {
 		neg = true
 		i = 1
 	}
-	if i >= n { return .None }
+	if i >= n {
+		return .None
+	}
 	let maxPos: I64 = 9223372036854775807
 	let limitDiv: I64 = maxPos / 10
 	var acc: I64 = 0
 	var minInt = false
 	for i < n {
 		let d = (bytes[i] - b'0') as I64
-		if d < 0 || d > 9 { return .None }
-		if acc > limitDiv { return .None }
+		if d < 0 || d > 9 {
+			return .None
+		}
+		if acc > limitDiv {
+			return .None
+		}
 		if acc == limitDiv {
 			if neg && d == 8 && i + 1 == n {
 				minInt = true
@@ -34,14 +42,20 @@ fun ParseIntExact(s: String) -> ?I64 {
 		}
 		i += 1
 	}
-	if minInt { return .Some(-9223372036854775807 - 1) }
-	if neg { return .Some(0 - acc) }
+	if minInt {
+		return .Some(-9223372036854775807 - 1)
+	}
+	if neg {
+		return .Some(0 - acc)
+	}
 	.Some(acc)
 }
 
 def Parser {
 	fun FlushArgs(var self, local: List[Argument]) -> RangeSlice {
-		if local.Len() == 0 { return RangeSlice{ start: 0i32; count: 0i32 } }
+		if local.Len() == 0 {
+			return RangeSlice{ start: 0i32; count: 0i32 }
+		}
 		let start = self.doc.arguments.Len() as I32
 		for i in 0..local.Len() {
 			self.doc.arguments.Push(local[i])
@@ -50,7 +64,9 @@ def Parser {
 	}
 
 	fun FlushDirs(var self, local: List[Directive]) -> RangeSlice {
-		if local.Len() == 0 { return RangeSlice{ start: 0i32; count: 0i32 } }
+		if local.Len() == 0 {
+			return RangeSlice{ start: 0i32; count: 0i32 }
+		}
 		let start = self.doc.directives.Len() as I32
 		for i in 0..local.Len() {
 			self.doc.directives.Push(local[i])
@@ -59,7 +75,9 @@ def Parser {
 	}
 
 	fun FlushVarDefs(var self, local: List[VariableDef]) -> RangeSlice {
-		if local.Len() == 0 { return RangeSlice{ start: 0i32; count: 0i32 } }
+		if local.Len() == 0 {
+			return RangeSlice{ start: 0i32; count: 0i32 }
+		}
 		let start = self.doc.varDefs.Len() as I32
 		for i in 0..local.Len() {
 			self.doc.varDefs.Push(local[i])
@@ -290,7 +308,9 @@ def Parser {
 	}
 
 	fun ParseDirectives(var self, depth: I64) -> RangeSlice ! GqlError {
-		if self.cur.kind != .At { return .Ok(RangeSlice{ start: 0i32; count: 0i32 }) }
+		if self.cur.kind != .At {
+			return .Ok(RangeSlice{ start: 0i32; count: 0i32 })
+		}
 		let local: List[Directive] = List.New()
 		for self.cur.kind == .At {
 			let atTok = try self.Advance()

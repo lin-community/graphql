@@ -2,9 +2,15 @@
 
 @NoGC
 fun HexVal(b: U8) -> I64 {
-	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
-	if b >= b'a' && b <= b'f' { return (b - b'a') as I64 + 10 }
-	if b >= b'A' && b <= b'F' { return (b - b'A') as I64 + 10 }
+	if b >= b'0' && b <= b'9' {
+		return (b - b'0') as I64
+	}
+	if b >= b'a' && b <= b'f' {
+		return (b - b'a') as I64 + 10
+	}
+	if b >= b'A' && b <= b'F' {
+		return (b - b'A') as I64 + 10
+	}
 	-1
 }
 
@@ -12,17 +18,17 @@ fun AppendUtf8Codepoint(sb: StringBuilder, cp: I64) {
 	if cp <= 0x7F {
 		sb.AppendByte(cp as U8)
 	} else if cp <= 0x7FF {
-		sb.AppendByte((0xC0 | cp >> 6) as U8)
-		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+		sb.AppendByte((0xC0 | (cp >> 6)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
 	} else if cp <= 0xFFFF {
-		sb.AppendByte((0xE0 | cp >> 12) as U8)
-		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
-		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+		sb.AppendByte((0xE0 | (cp >> 12)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 6) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
 	} else {
-		sb.AppendByte((0xF0 | cp >> 18) as U8)
-		sb.AppendByte((0x80 | cp >> 12 & 0x3F) as U8)
-		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
-		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+		sb.AppendByte((0xF0 | (cp >> 18)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 12) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 6) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
 	}
 }
 
@@ -30,14 +36,18 @@ fun AppendUtf8Codepoint(sb: StringBuilder, cp: I64) {
 fun IsBlankLine(s: String) -> Bool {
 	let b = s.Bytes()
 	for i in 0..b.Len() {
-		if b[i] != b' ' && b[i] != b'\t' { return false }
+		if b[i] != b' ' && b[i] != b'\t' {
+			return false
+		}
 	}
 	true
 }
 
 fun StripBlockStringIndent(raw: String) -> String {
 	let n = raw.Len()
-	if n == 0 { return "" }
+	if n == 0 {
+		return ""
+	}
 	let bytes = raw.Bytes()
 	let lines: List[String] = List.New()
 	var start: I64 = 0
@@ -95,7 +105,9 @@ fun StripBlockStringIndent(raw: String) -> String {
 	for last >= first && IsBlankLine(lines[last]) {
 		last -= 1
 	}
-	if first > last { return "" }
+	if first > last {
+		return ""
+	}
 	let sb = StringBuilder.WithCapacity(n)
 	for idx in first..last + 1 {
 		if idx > first {
@@ -118,7 +130,7 @@ def Lexer {
 				if hv < 0 {
 					return .Err(GqlError.At(.Syntax, "invalid unicode escape", line, col))
 				}
-				cp = cp << 4 | hv
+				cp = (cp << 4) | hv
 				digits += 1
 				if cp > 0x10FFFF {
 					return .Err(GqlError.At(.Syntax, "unicode escape out of range", line, col))
@@ -145,7 +157,7 @@ def Lexer {
 			if hv < 0 {
 				return .Err(GqlError.At(.Syntax, "invalid unicode escape digit", line, col))
 			}
-			cp = cp << 4 | hv
+			cp = (cp << 4) | hv
 			self.pos += 1
 			self.column += 1
 		}
@@ -161,14 +173,14 @@ def Lexer {
 				if hv < 0 {
 					return .Err(GqlError.At(.Syntax, "invalid low surrogate escape", line, col))
 				}
-				low = low << 4 | hv
+				low = (low << 4) | hv
 				self.pos += 1
 				self.column += 1
 			}
 			if low < 0xDC00 || low > 0xDFFF {
 				return .Err(GqlError.At(.Syntax, "invalid low surrogate range", line, col))
 			}
-			return .Ok(0x10000 + (cp - 0xD800 << 10) + (low - 0xDC00))
+			return .Ok(0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00))
 		}
 		if cp >= 0xDC00 && cp <= 0xDFFF {
 			return .Err(GqlError.At(.Syntax, "unpaired low surrogate", line, col))
@@ -186,7 +198,8 @@ def Lexer {
 			if b == 0u8 {
 				return .Err(GqlError.At(.Syntax, "unexpected NUL byte in block string", self.line, self.column))
 			}
-			if b == b'\\' && self.pos + 3 < self.len && self.bytes[self.pos + 1] == b'"' && self.bytes[self.pos + 2] == b'"' && self.bytes[self.pos + 3] == b'"' {
+			if b == b'\\' && self.pos + 3 < self.len && self.bytes[self.pos + 1] == b'"' &&
+					self.bytes[self.pos + 2] == b'"' && self.bytes[self.pos + 3] == b'"' {
 				if self.pos > chunkStart {
 					sb.Append(self.src.Slice(chunkStart, self.pos))
 				}
@@ -194,7 +207,8 @@ def Lexer {
 				self.pos += 4
 				self.column += 4
 				chunkStart = self.pos
-			} else if b == b'"' && self.pos + 2 < self.len && self.bytes[self.pos + 1] == b'"' && self.bytes[self.pos + 2] == b'"' {
+			} else if b == b'"' && self.pos + 2 < self.len && self.bytes[self.pos + 1] == b'"' &&
+					self.bytes[self.pos + 2] == b'"' {
 				if self.pos > chunkStart {
 					sb.Append(self.src.Slice(chunkStart, self.pos))
 				}

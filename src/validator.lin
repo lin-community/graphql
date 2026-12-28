@@ -29,8 +29,14 @@ def ExpandBudget {
 	}
 
 	fun FieldWeight(self, fieldName: String) -> I64 {
-		if !self.useSchema { return 1 }
-		let mapRef = if self.opKind == .Mutation { self.mutationComplexity } else { self.queryComplexity }
+		if !self.useSchema {
+			return 1
+		}
+		let mapRef = if self.opKind == .Mutation {
+			self.mutationComplexity
+		} else {
+			self.queryComplexity
+		}
 		match mapRef.Get(fieldName) {
 			.Some(w) => if w < 0 { 0 } else { w }
 			.None => 1
@@ -64,10 +70,20 @@ fun ValidateControlDirectives(doc: Document, dirsStart: I32, dirsCount: I32) -> 
 					match v.kind {
 						.Bool => .()
 						.Variable => .()
-						_ => return .Err(GqlError.At(.Validation, "directive '@" + d.name + "' argument 'if' must be Boolean or Variable", arg.line, arg.column))
+						_ => return .Err(GqlError.At(
+							.Validation,
+							"directive '@" + d.name + "' argument 'if' must be Boolean or Variable",
+							arg.line,
+							arg.column,
+						))
 					}
 				} else {
-					return .Err(GqlError.At(.Validation, "unknown argument '" + arg.name + "' on directive '@" + d.name + "'", arg.line, arg.column))
+					return .Err(GqlError.At(
+						.Validation,
+						"unknown argument '" + arg.name + "' on directive '@" + d.name + "'",
+						arg.line,
+						arg.column,
+					))
 				}
 			}
 			if !foundIf {
@@ -127,7 +143,12 @@ fun CheckSelectionCycle(doc: Document, root: NodeId, state: List[I32], origin: S
 					.Some(targetIdx) => {
 						let ti = targetIdx as I64
 						if state[ti] == 1i32 {
-							return .Err(GqlError.At(.CycleDetected, "fragment cycle detected involving '" + node.name + "' (from '" + origin + "')", node.line, node.column))
+							return .Err(GqlError.At(
+								.CycleDetected,
+								"fragment cycle detected involving '" + node.name + "' (from '" + origin + "')",
+								node.line,
+								node.column,
+							))
 						}
 						if state[ti] == 0i32 {
 							try CheckFragmentCycle(doc, ti, state)
@@ -258,7 +279,13 @@ pub fun ValidateDocument(doc: Document, limits: GqlLimits) -> Unit ! GqlError {
 
 /// Validates the document structure, fragment cycles, and post-expansion budgets for a
 /// specific operation using schema-configured field complexity weights.
-fun ValidateOperationWithSchema(doc: Document, opIdx: I64, limits: GqlLimits, queryComplexity: Map[String, I64], mutationComplexity: Map[String, I64]) -> Unit ! GqlError {
+fun ValidateOperationWithSchema(
+	doc: Document,
+	opIdx: I64,
+	limits: GqlLimits,
+	queryComplexity: Map[String, I64],
+	mutationComplexity: Map[String, I64],
+) -> Unit ! GqlError {
 	try ValidateStructureAndCycles(doc, limits)
 	let op = doc.operations[opIdx]
 	var budget = ExpandBudget{

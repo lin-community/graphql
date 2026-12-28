@@ -91,8 +91,16 @@ def Schema {
 				return GraphQlResponse{ dataJson: "null"; errors: errors }
 			}
 		}
-		let fields = if op.kind == .Mutation { self.mutationFields } else { self.queryFields }
-		let typeName = if op.kind == .Mutation { "Mutation" } else { "Query" }
+		let fields = if op.kind == .Mutation {
+			self.mutationFields
+		} else {
+			self.queryFields
+		}
+		let typeName = if op.kind == .Mutation {
+			"Mutation"
+		} else {
+			"Query"
+		}
 		let sb = StringBuilder.WithCapacity(128)
 		sb.AppendByte(b'{')
 		var first = true
@@ -114,7 +122,9 @@ fun SelectOperation(doc: Document, operationName: String) -> I64 ! GqlError {
 		return .Ok(0)
 	}
 	for i in 0..n {
-		if doc.operations[i].name == operationName { return .Ok(i) }
+		if doc.operations[i].name == operationName {
+			return .Ok(i)
+		}
 	}
 	.Err(GqlError.New(.Validation, "unknown operation '" + operationName + "'"))
 }
@@ -139,16 +149,20 @@ fun TrimAscii(s: String) -> String {
 			break
 		}
 	}
-	if lo == 0 && hi == b.Len() { return s }
+	if lo == 0 && hi == b.Len() {
+		return s
+	}
 	s.Slice(lo, hi)
 }
 
-fun ParseVariablesJson(raw: String, maxDepth: I64) -> Map[String, json.JsonValue] ! GqlError {
+fun ParseVariablesJson(raw: String, maxDepth: I64) -> Map[String, json.Value] ! GqlError {
 	let trimmed = TrimAscii(raw)
-	let empty: Map[String, json.JsonValue] = Map.New()
-	if trimmed.Len() == 0 || trimmed == "null" { return .Ok(empty) }
+	let empty: Map[String, json.Value] = Map.New()
+	if trimmed.Len() == 0 || trimmed == "null" {
+		return .Ok(empty)
+	}
 	let depth = if maxDepth < 1 { 1 } else { maxDepth }
-	let parsed = match json.ParseWith(trimmed, json.ParseOptions{ allowDuplicateKeys: false; maxDepth: depth }) {
+	let parsed = match json.ParseWith(trimmed, json.ParseConfig{ allowDuplicateKeys: false; maxDepth: depth }) {
 		.Ok(v) => v
 		.Err(e) => return .Err(GqlError.New(.Validation, "invalid variablesJson: " + e.ToString()))
 	}
@@ -158,33 +172,33 @@ fun ParseVariablesJson(raw: String, maxDepth: I64) -> Map[String, json.JsonValue
 	}
 }
 
-fun AstValueToJsonValue(doc: Document, valueId: NodeId, vars: Map[String, json.JsonValue]) -> json.JsonValue ! GqlError {
+fun AstValueToJsonValue(doc: Document, valueId: NodeId, vars: Map[String, json.Value]) -> json.Value ! GqlError {
 	let v = doc.values[valueId as I64]
 	match v.kind {
-		.Null => .Ok(json.JsonValue.Null)
-		.Bool => .Ok(json.JsonValue.Bool(v.boolVal))
-		.Int => .Ok(json.JsonValue.Int(v.intVal))
-		.Float => .Ok(json.JsonValue.Float(v.floatVal))
-		.Str => .Ok(json.JsonValue.Str(v.text))
-		.Enum => .Ok(json.JsonValue.Str(v.text))
+		.Null => .Ok(json.Value.Null)
+		.Bool => .Ok(json.Value.Bool(v.boolVal))
+		.Int => .Ok(json.Value.Int(v.intVal))
+		.Float => .Ok(json.Value.Float(v.floatVal))
+		.Str => .Ok(json.Value.Str(v.text))
+		.Enum => .Ok(json.Value.Str(v.text))
 		.Variable => {
 			match vars.Get(v.text) {
 				.Some(bound) => .Ok(bound)
-				.None => .Ok(json.JsonValue.Null)
+				.None => .Ok(json.Value.Null)
 			}
 		}
 		.ListVal => {
-			let items = List[json.JsonValue].WithCapacity(v.childCount as I64)
+			let items = List[json.Value].WithCapacity(v.childCount as I64)
 			var cur = v.firstChild
 			for cur != NO_NODE {
 				let item = try AstValueToJsonValue(doc, cur, vars)
 				items.Push(item)
 				cur = doc.values[cur as I64].nextSibling
 			}
-			.Ok(json.JsonValue.Arr(items))
+			.Ok(json.Value.Arr(items))
 		}
 		.ObjectVal => {
-			let entries: Map[String, json.JsonValue] = Map.New()
+			let entries: Map[String, json.Value] = Map.New()
 			var cur = v.firstChild
 			for cur != NO_NODE {
 				let fieldNode = doc.values[cur as I64]
@@ -192,14 +206,18 @@ fun AstValueToJsonValue(doc: Document, valueId: NodeId, vars: Map[String, json.J
 				entries.Set(fieldNode.key, fieldVal)
 				cur = fieldNode.nextSibling
 			}
-			.Ok(json.JsonValue.Obj(entries))
+			.Ok(json.Value.Obj(entries))
 		}
 	}
 }
 
-fun ResolveOperationVars(doc: Document, op: OperationDef, rawVars: Map[String, json.JsonValue]) -> Map[String, json.JsonValue] ! GqlError {
-	let out: Map[String, json.JsonValue] = Map.New()
-	let emptyVars: Map[String, json.JsonValue] = Map.New()
+fun ResolveOperationVars(
+	doc: Document,
+	op: OperationDef,
+	rawVars: Map[String, json.Value],
+) -> Map[String, json.Value] ! GqlError {
+	let out: Map[String, json.Value] = Map.New()
+	let emptyVars: Map[String, json.Value] = Map.New()
 	let start = op.varsStart as I64
 	let count = op.varsCount as I64
 	for i in 0..count {
@@ -224,7 +242,12 @@ fun ResolveOperationVars(doc: Document, op: OperationDef, rawVars: Map[String, j
 	.Ok(out)
 }
 
-fun ShouldIncludeSelection(doc: Document, dirsStart: I32, dirsCount: I32, vars: Map[String, json.JsonValue]) -> Bool ! GqlError {
+fun ShouldIncludeSelection(
+	doc: Document,
+	dirsStart: I32,
+	dirsCount: I32,
+	vars: Map[String, json.Value],
+) -> Bool ! GqlError {
 	let start = dirsStart as I64
 	let count = dirsCount as I64
 	for i in 0..count {
@@ -243,21 +266,30 @@ fun ShouldIncludeSelection(doc: Document, dirsStart: I32, dirsCount: I32, vars: 
 						.Bool(b) => {
 							flag = b
 						}
-						_ => return .Err(GqlError.At(.Validation, "directive '@" + d.name + "' argument 'if' must resolve to Boolean", arg.line, arg.column))
+						_ => return .Err(GqlError.At(
+							.Validation,
+							"directive '@" + d.name + "' argument 'if' must resolve to Boolean",
+							arg.line,
+							arg.column,
+						))
 					}
 				}
 			}
 			if !found {
 				return .Err(GqlError.At(.Validation, "directive '@" + d.name + "' requires argument 'if'", d.line, d.column))
 			}
-			if d.name == "skip" && flag { return .Ok(false) }
-			if d.name == "include" && !flag { return .Ok(false) }
+			if d.name == "skip" && flag {
+				return .Ok(false)
+			}
+			if d.name == "include" && !flag {
+				return .Ok(false)
+			}
 		}
 	}
 	.Ok(true)
 }
 
-fun WriteAstValueJson(doc: Document, valueId: NodeId, vars: Map[String, json.JsonValue], sb: StringBuilder) {
+fun WriteAstValueJson(doc: Document, valueId: NodeId, vars: Map[String, json.Value], sb: StringBuilder) {
 	let v = doc.values[valueId as I64]
 	match v.kind {
 		.Null => sb.Append("null")
@@ -315,8 +347,10 @@ fun WriteAstValueJson(doc: Document, valueId: NodeId, vars: Map[String, json.Jso
 	}
 }
 
-fun BuildArgsJson(doc: Document, argsStart: I32, argsCount: I32, vars: Map[String, json.JsonValue]) -> String {
-	if argsCount <= 0i32 { return "{}" }
+fun BuildArgsJson(doc: Document, argsStart: I32, argsCount: I32, vars: Map[String, json.Value]) -> String {
+	if argsCount <= 0i32 {
+		return "{}"
+	}
 	let sb = StringBuilder.WithCapacity(64)
 	sb.AppendByte(b'{')
 	let start = argsStart as I64
@@ -345,7 +379,16 @@ fun WriteJsonFieldKey(sb: StringBuilder, key: String, first: Bool) -> Bool {
 	false
 }
 
-fun ProjectJsonValue(doc: Document, selRoot: NodeId, value: json.JsonValue, vars: Map[String, json.JsonValue], depth: I64, limits: GqlLimits, sb: StringBuilder, errors: List[GqlError]) {
+fun ProjectJsonValue(
+	doc: Document,
+	selRoot: NodeId,
+	value: json.Value,
+	vars: Map[String, json.Value],
+	depth: I64,
+	limits: GqlLimits,
+	sb: StringBuilder,
+	errors: List[GqlError],
+) {
 	if depth > limits.maxDepth {
 		errors.Push(GqlError.New(.LimitExceeded, "response projection exceeds maxDepth"))
 		sb.Append("null")
@@ -372,7 +415,17 @@ fun ProjectJsonValue(doc: Document, selRoot: NodeId, value: json.JsonValue, vars
 	}
 }
 
-fun ProjectObjectSelection(doc: Document, selRoot: NodeId, entries: Map[String, json.JsonValue], vars: Map[String, json.JsonValue], depth: I64, limits: GqlLimits, sb: StringBuilder, errors: List[GqlError], firstIn: Bool) -> Bool {
+fun ProjectObjectSelection(
+	doc: Document,
+	selRoot: NodeId,
+	entries: Map[String, json.Value],
+	vars: Map[String, json.Value],
+	depth: I64,
+	limits: GqlLimits,
+	sb: StringBuilder,
+	errors: List[GqlError],
+	firstIn: Bool,
+) -> Bool {
 	var first = firstIn
 	var cur = selRoot
 	for cur != NO_NODE {
@@ -387,7 +440,11 @@ fun ProjectObjectSelection(doc: Document, selRoot: NodeId, entries: Map[String, 
 		if inc {
 			match node.kind {
 				.Field => {
-					let respKey = if node.alias.Len() > 0 { node.alias } else { node.name }
+					let respKey = if node.alias.Len() > 0 {
+						node.alias
+					} else {
+						node.name
+					}
 					first = WriteJsonFieldKey(sb, respKey, first)
 					match entries.Get(node.name) {
 						.Some(v) => {
@@ -407,7 +464,17 @@ fun ProjectObjectSelection(doc: Document, selRoot: NodeId, entries: Map[String, 
 					match doc.fragmentIndex.Get(node.name) {
 						.Some(fIdx) => {
 							let frag = doc.fragments[fIdx as I64]
-							first = ProjectObjectSelection(doc, frag.selectionRoot, entries, vars, depth, limits, sb, errors, first)
+							first = ProjectObjectSelection(
+								doc,
+								frag.selectionRoot,
+								entries,
+								vars,
+								depth,
+								limits,
+								sb,
+								errors,
+								first,
+							)
 						}
 						.None => errors.Push(GqlError.At(.Validation, "unknown fragment '" + node.name + "'", node.line, node.column))
 					}
@@ -419,7 +486,17 @@ fun ProjectObjectSelection(doc: Document, selRoot: NodeId, entries: Map[String, 
 	first
 }
 
-fun ExecuteRootSelections(doc: Document, selRoot: NodeId, fields: Map[String, FieldDef], typeName: String, vars: Map[String, json.JsonValue], limits: GqlLimits, sb: StringBuilder, errors: List[GqlError], firstIn: Bool) -> Bool {
+fun ExecuteRootSelections(
+	doc: Document,
+	selRoot: NodeId,
+	fields: Map[String, FieldDef],
+	typeName: String,
+	vars: Map[String, json.Value],
+	limits: GqlLimits,
+	sb: StringBuilder,
+	errors: List[GqlError],
+	firstIn: Bool,
+) -> Bool {
 	var first = firstIn
 	var cur = selRoot
 	for cur != NO_NODE {
@@ -434,7 +511,11 @@ fun ExecuteRootSelections(doc: Document, selRoot: NodeId, fields: Map[String, Fi
 		if inc {
 			match node.kind {
 				.Field => {
-					let respKey = if node.alias.Len() > 0 { node.alias } else { node.name }
+					let respKey = if node.alias.Len() > 0 {
+						node.alias
+					} else {
+						node.name
+					}
 					first = WriteJsonFieldKey(sb, respKey, first)
 					if node.name == "__typename" {
 						sb.AppendByte(b'"')
@@ -450,11 +531,32 @@ fun ExecuteRootSelections(doc: Document, selRoot: NodeId, fields: Map[String, Fi
 										if rawJson.Len() == 0 {
 											sb.Append("null")
 										} else if node.firstChild != NO_NODE {
-											let depth = if limits.maxDepth < 1 { 1 } else { limits.maxDepth }
-											match json.ParseWith(rawJson, json.ParseOptions{ allowDuplicateKeys: false; maxDepth: depth }) {
-												.Ok(parsed) => ProjectJsonValue(doc, node.firstChild, parsed, vars, 2, limits, sb, errors)
+											let depth = if limits.maxDepth < 1 {
+												1
+											} else {
+												limits.maxDepth
+											}
+											match json.ParseWith(
+												rawJson,
+												json.ParseConfig{ allowDuplicateKeys: false; maxDepth: depth },
+											) {
+												.Ok(parsed) => ProjectJsonValue(
+													doc,
+													node.firstChild,
+													parsed,
+													vars,
+													2,
+													limits,
+													sb,
+													errors,
+												)
 												.Err(e) => {
-													errors.Push(GqlError.At(.Execution, "resolver returned invalid JSON: " + e.ToString(), node.line, node.column))
+													errors.Push(GqlError.At(
+														.Execution,
+														"resolver returned invalid JSON: " + e.ToString(),
+														node.line,
+														node.column,
+													))
 													sb.Append("null")
 												}
 											}
@@ -469,7 +571,12 @@ fun ExecuteRootSelections(doc: Document, selRoot: NodeId, fields: Map[String, Fi
 								}
 							}
 							.None => {
-								errors.Push(GqlError.At(.Validation, "unknown field '" + node.name + "' on " + typeName, node.line, node.column))
+								errors.Push(GqlError.At(
+									.Validation,
+									"unknown field '" + node.name + "' on " + typeName,
+									node.line,
+									node.column,
+								))
 								sb.Append("null")
 							}
 						}
@@ -484,7 +591,17 @@ fun ExecuteRootSelections(doc: Document, selRoot: NodeId, fields: Map[String, Fi
 					match doc.fragmentIndex.Get(node.name) {
 						.Some(fIdx) => {
 							let frag = doc.fragments[fIdx as I64]
-							first = ExecuteRootSelections(doc, frag.selectionRoot, fields, typeName, vars, limits, sb, errors, first)
+							first = ExecuteRootSelections(
+								doc,
+								frag.selectionRoot,
+								fields,
+								typeName,
+								vars,
+								limits,
+								sb,
+								errors,
+								first,
+							)
 						}
 						.None => errors.Push(GqlError.At(.Validation, "unknown fragment '" + node.name + "'", node.line, node.column))
 					}
