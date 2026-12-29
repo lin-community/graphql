@@ -158,6 +158,7 @@ fun SdlSkipOptionalDesc(var p: SdlParser) -> String ! GqlError {
 
 fun SdlSkipDirective(var p: SdlParser) -> Unit ! GqlError {
 	for p.tok.kind == .At {
+		try SdlBumpNode(var p)
 		_ = try SdlAdvance(var p)
 		_ = try SdlExpectName(var p)
 		if p.tok.kind == .LParen {
@@ -167,8 +168,12 @@ fun SdlSkipDirective(var p: SdlParser) -> Unit ! GqlError {
 				if p.tok.kind == .Eof {
 					return .Err(GqlError.At(.Syntax, "unterminated directive arguments in SDL", p.tok.line, p.tok.column))
 				}
+				try SdlBumpNode(var p)
 				if p.tok.kind == .LParen {
 					depth += 1
+					if depth > p.limits.maxDepth {
+						return .Err(GqlError.At(.LimitExceeded, "SDL directive nesting exceeds maxDepth", p.tok.line, p.tok.column))
+					}
 				} else if p.tok.kind == .RParen {
 					depth -= 1
 				}
@@ -193,8 +198,12 @@ fun SdlSkipDefaultValue(var p: SdlParser) -> String ! GqlError {
 				break
 			}
 		}
+		try SdlBumpNode(var p)
 		if p.tok.kind == .LBracket || p.tok.kind == .LBrace {
 			depth += 1
+			if depth > p.limits.maxDepth {
+				return .Err(GqlError.At(.LimitExceeded, "SDL default value nesting exceeds maxDepth", p.tok.line, p.tok.column))
+			}
 		} else if p.tok.kind == .RBracket || p.tok.kind == .RBrace {
 			if depth == 0 {
 				break

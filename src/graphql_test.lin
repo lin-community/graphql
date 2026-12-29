@@ -124,6 +124,7 @@ fun ParseJsonObj(raw: String, t: ^testing.Test) -> Map[String, json.Value] {
 }
 
 // WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-061 and #ISSUE-069 (place concurrent --race test first with Channel token gate)
+@When(BuildTarget.HAS_THREADS)
 @Test
 fun TestConcurrentSchemaExecuteRace(t: ^testing.Test) {
 	let schema = MakeTestSchema()

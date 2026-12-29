@@ -1,5 +1,6 @@
 //! Immutable GraphQL schema registry and synchronous query/mutation executor.
 
+import core.math
 import std.json
 
 struct FieldDef {
@@ -211,6 +212,100 @@ fun AstValueToJsonValue(doc: Document, valueId: NodeId, vars: Map[String, json.V
 	}
 }
 
+fun CoerceVariableValue(
+	varName: String,
+	typeStr: String,
+	val: json.Value,
+	depth: I64,
+	maxDepth: I64,
+	line: I64,
+	col: I64,
+) -> json.Value ! GqlError {
+	if depth > maxDepth {
+		return .Err(GqlError.At(.LimitExceeded, "variable '$" + varName + "' exceeds maxDepth", line, col))
+	}
+	let n = typeStr.Len()
+	if n == 0 {
+		return .Ok(val)
+	}
+	var isNonNull = false
+	var inner = typeStr
+	if typeStr.ByteAt(n - 1) == b'!' {
+		isNonNull = true
+		inner = typeStr.Slice(0, n - 1)
+	}
+	if val.IsNull() {
+		if isNonNull {
+			return .Err(GqlError.At(.Validation, "variable '$" + varName + "' cannot be null", line, col))
+		}
+		return .Ok(json.Value.Null)
+	}
+	let inLen = inner.Len()
+	if inLen >= 2 && inner.ByteAt(0) == b'[' && inner.ByteAt(inLen - 1) == b']' {
+		let elemType = inner.Slice(1, inLen - 1)
+		match val {
+			.Arr(items) => {
+				let coerced = List[json.Value].WithCapacity(items.Len())
+				for i in 0..items.Len() {
+					let c = try CoerceVariableValue(varName, elemType, items[i], depth + 1, maxDepth, line, col)
+					coerced.Push(c)
+				}
+				return .Ok(json.Value.Arr(coerced))
+			}
+			_ => {
+				// GraphQL October 2021 §3.11: single non-null item coerces to a 1-element list.
+				let single = try CoerceVariableValue(varName, elemType, val, depth + 1, maxDepth, line, col)
+				let list: List[json.Value] = [single]
+				return .Ok(json.Value.Arr(list))
+			}
+		}
+	}
+	if inner == "Int" {
+		match val {
+			.Int(iv) => {
+				if iv < -2147483648 || iv > 2147483647 {
+					return .Err(GqlError.At(.Validation, "variable '$" + varName + "' Int out of 32-bit range", line, col))
+				}
+				return .Ok(val)
+			}
+			_ => return .Err(GqlError.At(.Validation, "variable '$" + varName + "' expected Int", line, col))
+		}
+	}
+	if inner == "Float" {
+		match val {
+			.Float(fv) => {
+				if !math.IsFinite(fv) {
+					return .Err(GqlError.At(.Validation, "variable '$" + varName + "' Float must be finite", line, col))
+				}
+				return .Ok(val)
+			}
+			.Int(iv) => return .Ok(json.Value.Float(iv as F64))
+			_ => return .Err(GqlError.At(.Validation, "variable '$" + varName + "' expected Float", line, col))
+		}
+	}
+	if inner == "String" {
+		match val {
+			.Str(_) => return .Ok(val)
+			_ => return .Err(GqlError.At(.Validation, "variable '$" + varName + "' expected String", line, col))
+		}
+	}
+	if inner == "Boolean" {
+		match val {
+			.Bool(_) => return .Ok(val)
+			_ => return .Err(GqlError.At(.Validation, "variable '$" + varName + "' expected Boolean", line, col))
+		}
+	}
+	if inner == "ID" {
+		match val {
+			.Str(_) => return .Ok(val)
+			.Int(iv) => return .Ok(json.Value.Str(iv.ToString()))
+			_ => return .Err(GqlError.At(.Validation, "variable '$" + varName + "' expected ID (String or Int)", line, col))
+		}
+	}
+	// Custom scalar, enum, or input object: non-null already checked above.
+	.Ok(val)
+}
+
 fun ResolveOperationVars(
 	doc: Document,
 	op: OperationDef,
@@ -224,15 +319,14 @@ fun ResolveOperationVars(
 		let vd = doc.varDefs[start + i]
 		match rawVars.Get(vd.name) {
 			.Some(val) => {
-				if vd.isNonNull && val.IsNull() {
-					return .Err(GqlError.At(.Validation, "variable '$" + vd.name + "' cannot be null", vd.line, vd.column))
-				}
-				out.Set(vd.name, val)
+				let coerced = try CoerceVariableValue(vd.name, vd.typeName, val, 0, 64, vd.line, vd.column)
+				out.Set(vd.name, coerced)
 			}
 			.None => {
 				if vd.defaultValueId != NO_NODE {
 					let defVal = try AstValueToJsonValue(doc, vd.defaultValueId, emptyVars)
-					out.Set(vd.name, defVal)
+					let coerced = try CoerceVariableValue(vd.name, vd.typeName, defVal, 0, 64, vd.line, vd.column)
+					out.Set(vd.name, coerced)
 				} else if vd.isNonNull {
 					return .Err(GqlError.At(.Validation, "missing required variable '$" + vd.name + "'", vd.line, vd.column))
 				}

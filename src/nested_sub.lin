@@ -130,6 +130,7 @@ def GraphQlEngine {
 		try limits.Validate()
 		let doc = try ParseDocumentRaw(req.query, limits)
 		let opIdx = try SelectOperation(doc, req.operationName)
+		try ValidateOperationWithSchema(doc, opIdx, limits, self.subscriptionComplexity, self.subscriptionComplexity)
 		let op = doc.operations[opIdx]
 		if op.kind != .Subscription {
 			return .Err(GqlError.At(.Validation, "Subscribe() requires a subscription operation", op.line, op.column))

@@ -1,0 +1,394 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.json
+import std.testing
+
+fun ResolveEchoArgs(argsJson: String, parentJson: String) -> String ! GqlError {
+	_ = parentJson
+	.Ok(argsJson)
+}
+
+fun MakeSecuritySchema() -> Schema {
+	var s = MakeTestSchema()
+	s.AddQueryField("echo", 1, ResolveEchoArgs)
+	s
+}
+
+// 8-coroutine --race stress across Schema.Execute, GraphQlEngine, variable coercion, and DoS guards.
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestGraphQl8CoroutineSecurityRaceStress(t: ^testing.Test) {
+	let schema = MakeSecuritySchema()
+	let limits = GqlLimits.Default()
+	let gate = Channel[I64].New(8)
+	for g in 0..8 {
+		_ = gate.TrySend(g)
+	}
+	let validQ = "query Q($n: Int!, $ratio: Float, $id: ID!, $tags: [String!]!) { echo(n: $n, ratio: $ratio, id: $id, tags: $tags) ping }"
+	let cycleQ = "fragment A on Query { ...B } fragment B on Query { ...A } { ...A }"
+	let aliasQ = """
+		fragment Ten on Query {
+			a1: ping a2: ping a3: ping a4: ping a5: ping
+			a6: ping a7: ping a8: ping a9: ping a10: ping
+		}
+		{ ...Ten ...Ten ...Ten ...Ten }
+		"""
+	let depthQ = "{ a { a { a { a { a { a { a { a { a { a { a { a { a { a { a { a { a } } } } } } } } } } } } } } } } }"
+	let badVarQ = "query Bad($n: Int!) { echo(n: $n) }"
+
+	let handles: List[Task[I64]] = []
+	for w in 0..8 {
+		let wid = w
+		let h = spawn {
+			var ok = 0
+			for i in 0..60 {
+				let tok = <-gate ?? 0
+				let mode = (wid + i) % 5
+				if mode == 0 {
+					let vars = #"{"n":"# + i.ToString() + #","ratio":7,"id":99,"tags":"single"}"#
+					let r = schema.Execute(
+						GraphQlRequest{ query: validQ; operationName: "Q"; variablesJson: vars },
+						limits,
+					)
+					let j = r.ToJson()
+					if r.errors.Len() == 0 && j.Contains(#""id":"99""#) && j.Contains(#""tags":["single"]"#) {
+						ok += 1
+					}
+				} else if mode == 1 {
+					let r = schema.Execute(GraphQlRequest{ query: cycleQ }, limits)
+					if r.errors.Len() == 1 && r.errors[0].kind == .CycleDetected {
+						ok += 1
+					}
+				} else if mode == 2 {
+					let r = schema.Execute(GraphQlRequest{ query: aliasQ }, limits)
+					if r.errors.Len() == 1 && r.errors[0].kind == .LimitExceeded {
+						ok += 1
+					}
+				} else if mode == 3 {
+					let r = schema.Execute(GraphQlRequest{ query: depthQ }, limits)
+					if r.errors.Len() == 1 && r.errors[0].kind == .LimitExceeded {
+						ok += 1
+					}
+				} else {
+					let r = schema.Execute(
+						GraphQlRequest{
+							query: badVarQ
+							operationName: "Bad"
+							variablesJson: #"{"n":"not-an-int"}"#
+						},
+						limits,
+					)
+					if r.errors.Len() == 1 && r.errors[0].kind == .Validation {
+						ok += 1
+					}
+				}
+				_ = gate <- tok
+			}
+			ok
+		}
+		handles.Push(h)
+	}
+	var total = 0
+	for i in 0..handles.Len() {
+		total += handles[i].Join()
+	}
+	t.Equal(total, 8 * 60)
+}
+
+@Test
+fun TestSecurityQueryDepthAliasAndFieldCountDoS(t: ^testing.Test) {
+	let schema = MakeSecuritySchema()
+	let limits = GqlLimits.Default()
+
+	// 1. Deeply nested query `{ a { a { a ... } } }` > maxDepth fails closed cleanly (depth 64).
+	let sbDeep = StringBuilder.WithCapacity(512)
+	for _ in 0..64 {
+		sbDeep.Append("{ a ")
+	}
+	for _ in 0..64 {
+		sbDeep.Append("}")
+	}
+	let deepResp = schema.Execute(GraphQlRequest{ query: sbDeep.Build() }, limits)
+	t.Equal(deepResp.errors.Len(), 1)
+	ExpectTrue(t, deepResp.errors[0].kind == .LimitExceeded)
+
+	// Deeply nested input object argument `{ echo(x: { a: { a: ... } }) }` > maxDepth fails closed!
+	let sbArg = StringBuilder.WithCapacity(256)
+	sbArg.Append("{ echo(x: ")
+	for _ in 0..24 {
+		sbArg.Append("{ a: ")
+	}
+	sbArg.Append("1")
+	for _ in 0..24 {
+		sbArg.Append(" }")
+	}
+	sbArg.Append(") }")
+	AssertErrorKind(ParseDocument(sbArg.Build(), limits), .LimitExceeded, t)
+
+	// Deeply nested list type ref `query($x: [[[[...]]]])` > maxDepth fails closed!
+	let sbType = StringBuilder.WithCapacity(128)
+	sbType.Append("query($x: ")
+	for _ in 0..24 {
+		sbType.Append("[")
+	}
+	sbType.Append("Int")
+	for _ in 0..24 {
+		sbType.Append("]")
+	}
+	sbType.Append(") { ping }")
+	AssertErrorKind(ParseDocument(sbType.Build(), limits), .LimitExceeded, t)
+
+	// 2. Massive 500-alias amplification `{ a1: x a2: x ... a500: x }` fails closed!
+	let sb500 = StringBuilder.WithCapacity(4096)
+	sb500.Append("{ ")
+	for i in 1..501 {
+		sb500.Append("a")
+		sb500.Append(i.ToString())
+		sb500.Append(": ping ")
+	}
+	sb500.Append("}")
+	let aliasResp = schema.Execute(GraphQlRequest{ query: sb500.Build() }, limits)
+	t.Equal(aliasResp.errors.Len(), 1)
+	ExpectTrue(t, aliasResp.errors[0].kind == .LimitExceeded)
+
+	// 3. Unaliased 600-field count DoS `{ ping ping ... }` exceeds maxComplexity (500) and fails closed!
+	let sbFields = StringBuilder.WithCapacity(4096)
+	sbFields.Append("{ ")
+	for _ in 0..600 {
+		sbFields.Append("ping ")
+	}
+	sbFields.Append("}")
+	let fieldsResp = schema.Execute(GraphQlRequest{ query: sbFields.Build() }, limits)
+	t.Equal(fieldsResp.errors.Len(), 1)
+	ExpectTrue(t, fieldsResp.errors[0].kind == .LimitExceeded)
+}
+
+@Test
+fun TestSecurityCyclicFragmentAndSubscriptionDoSGuards(t: ^testing.Test) {
+	let limits = GqlLimits.Default()
+
+	// 1. Direct 2-node mutual cyclic fragment `A -> B -> A` fails closed with CycleDetected.
+	let mutualCycle = """
+		fragment A on Query { ...B }
+		fragment B on Query { ...A }
+		{ ...A }
+		"""
+	AssertErrorKind(ParseDocument(mutualCycle, limits), .CycleDetected, t)
+
+	// 2. Deep non-cyclic fragment chain (120 fragments F0 -> F1 -> ... -> F119) fails closed before stack overflow!
+	let chainSb = StringBuilder.WithCapacity(4096)
+	chainSb.Append("{ ...F0 }\n")
+	for i in 0..120 {
+		chainSb.Append("fragment F")
+		chainSb.Append(i.ToString())
+		chainSb.Append(" on Query { ...F")
+		chainSb.Append((i + 1).ToString())
+		chainSb.Append(" }\n")
+	}
+	chainSb.Append("fragment F120 on Query { ping }\n")
+	AssertErrorKind(ParseDocument(chainSb.Build(), GqlLimits{ maxNodes: 10000; maxDepth: 16 }), .LimitExceeded, t)
+
+	// 3. Subscription engine MUST validate cyclic fragments & alias bombs (not bypass validation!).
+	let baseSchema = MakeSecuritySchema()
+	var engine = GraphQlEngine.New(baseSchema, .None)
+	engine.AddSubscriptionField("events", 1) { _args, emit =>
+		emit(#"{"id":1}"#)
+		.Ok(.())
+	}
+	let subCycle = """
+		fragment A on Event { ...B }
+		fragment B on Event { ...A }
+		subscription { events { ...A } }
+		"""
+	match engine.Subscribe(GraphQlRequest{ query: subCycle }, limits, _ev => {}) {
+		.Ok(_) => t.Fail("Subscribe must reject cyclic fragments")
+		.Err(e) => ExpectTrue(t, e.kind == .CycleDetected)
+	}
+
+	let subAliasSb = StringBuilder.WithCapacity(1024)
+	subAliasSb.Append("subscription { events { ")
+	for i in 0..40 {
+		subAliasSb.Append("a")
+		subAliasSb.Append(i.ToString())
+		subAliasSb.Append(": id ")
+	}
+	subAliasSb.Append("} }")
+	match engine.Subscribe(GraphQlRequest{ query: subAliasSb.Build() }, limits, _ev => {}) {
+		.Ok(_) => t.Fail("Subscribe must reject alias amplification")
+		.Err(e) => ExpectTrue(t, e.kind == .LimitExceeded)
+	}
+
+	// 4. SDL directive node-limit DoS guard.
+	let sdlBomb = StringBuilder.WithCapacity(2048)
+	sdlBomb.Append("type Q @dir(")
+	for i in 0..200 {
+		sdlBomb.Append("a")
+		sdlBomb.Append(i.ToString())
+		sdlBomb.Append(": 1 ")
+	}
+	sdlBomb.Append(") { id: ID }")
+	match ParseSchemaSdl(sdlBomb.Build(), GqlLimits{ maxNodes: 50 }) {
+		.Ok(_) => t.Fail("SDL directive bomb must fail LimitExceeded")
+		.Err(e) => ExpectTrue(t, e.kind == .LimitExceeded)
+	}
+}
+
+@Test
+fun TestSecurityVariableTypeCoercionAndDirectives(t: ^testing.Test) {
+	let schema = MakeSecuritySchema()
+	let limits = GqlLimits.Default()
+
+	// Valid coercion: Int -> Float, Int -> ID, single value -> [String!]!, nested list, defaults.
+	let coerceQ = """
+		query Coerce(
+			$i: Int!,
+			$f: Float!,
+			$s: String = "def",
+			$b: Boolean!,
+			$id: ID!,
+			$tags: [String!]!,
+			$matrix: [[Int!]]
+		) {
+			echo(i: $i, f: $f, s: $s, b: $b, id: $id, tags: $tags, matrix: $matrix)
+		}
+		"""
+	let okResp = schema.Execute(
+		GraphQlRequest{
+			query: coerceQ
+			operationName: "Coerce"
+			variablesJson: #"{"i":42,"f":7,"b":true,"id":1001,"tags":"solo","matrix":[[1,2],3]}"#
+		},
+		limits,
+	)
+	t.Equal(okResp.errors.Len(), 0)
+	let okJson = okResp.ToJson()
+	ExpectTrue(t, okJson.Contains(#""s":"def""#))
+	ExpectTrue(t, okJson.Contains(#""id":"1001""#))
+	ExpectTrue(t, okJson.Contains(#""tags":["solo"]"#))
+	ExpectTrue(t, okJson.Contains(#""matrix":[[1,2],[3]]"#))
+
+	// Invalid variable types MUST fail closed with Validation!
+	let badCases: List[String] = [
+		#"{"i":"42","f":1.0,"b":true,"id":"x","tags":["a"]}"#,
+		#"{"i":3.14,"f":1.0,"b":true,"id":"x","tags":["a"]}"#,
+		#"{"i":2147483648,"f":1.0,"b":true,"id":"x","tags":["a"]}"#,
+		#"{"i":1,"f":"1.5","b":true,"id":"x","tags":["a"]}"#,
+		#"{"i":1,"f":1.0,"s":123,"b":true,"id":"x","tags":["a"]}"#,
+		#"{"i":1,"f":1.0,"b":"true","id":"x","tags":["a"]}"#,
+		#"{"i":1,"f":1.0,"b":true,"id":true,"tags":["a"]}"#,
+		#"{"i":1,"f":1.0,"b":true,"id":"x","tags":["ok",null]}"#,
+		#"{"i":1,"f":1.0,"b":true,"id":"x","tags":[123]}"#,
+		#"{"i":1,"f":1.0,"b":true,"id":"x","tags":null}"#,
+	]
+	for idx in 0..badCases.Len() {
+		let r = schema.Execute(
+			GraphQlRequest{
+				query: coerceQ
+				operationName: "Coerce"
+				variablesJson: badCases[idx]
+			},
+			limits,
+		)
+		t.Equal(r.errors.Len(), 1)
+		ExpectTrue(t, r.errors[0].kind == .Validation)
+	}
+
+	// Default value violating declared variable type fails closed.
+	let badDef = schema.Execute(
+		GraphQlRequest{
+			query: #"query D($n: Int = "wrong") { echo(n: $n) }"#
+			operationName: "D"
+		},
+		limits,
+	)
+	t.Equal(badDef.errors.Len(), 1)
+	ExpectTrue(t, badDef.errors[0].kind == .Validation)
+
+	// Directives @include / @skip full truth table + duplicate directive rejection.
+	let dirQ = """
+		query Dir($inc: Boolean!, $skp: Boolean!) {
+			a: ping @include(if: $inc) @skip(if: $skp)
+			b: ping @include(if: true) @skip(if: false)
+			c: ping @include(if: false) @skip(if: false)
+			d: ping @include(if: true) @skip(if: true)
+		}
+		"""
+	let d1 = schema.Execute(
+		GraphQlRequest{
+			query: dirQ
+			operationName: "Dir"
+			variablesJson: #"{"inc":true,"skp":false}"#
+		},
+		limits,
+	)
+	t.Equal(d1.errors.Len(), 0)
+	t.Equal(d1.ToJson(), #"{"data":{"a":"pong","b":"pong"}}"#)
+
+	let d2 = schema.Execute(
+		GraphQlRequest{
+			query: dirQ
+			operationName: "Dir"
+			variablesJson: #"{"inc":true,"skp":true}"#
+		},
+		limits,
+	)
+	t.Equal(d2.errors.Len(), 0)
+	t.Equal(d2.ToJson(), #"{"data":{"b":"pong"}}"#)
+
+	let d3 = schema.Execute(
+		GraphQlRequest{
+			query: dirQ
+			operationName: "Dir"
+			variablesJson: #"{"inc":false,"skp":false}"#
+		},
+		limits,
+	)
+	t.Equal(d3.errors.Len(), 0)
+	t.Equal(d3.ToJson(), #"{"data":{"b":"pong"}}"#)
+
+	// Duplicate @include or @skip on same field rejected.
+	AssertErrorKind(ParseDocument("{ ping @include(if: true) @include(if: false) }", limits), .Validation, t)
+	AssertErrorKind(ParseDocument("{ ping @skip(if: false) @skip(if: true) }", limits), .Validation, t)
+}
+
+@Test
+fun TestSecurityBlockStringsUnicodeEscapesAndSyntaxFailClosed(t: ^testing.Test) {
+	let limits = GqlLimits.Default()
+
+	// Variable-width \u{1F680}, surrogate pair \uD83D\uDE80, BMP \u00E9, empty block string """""".
+	let okStr = #"{ echo(a: "\u{1F680}", b: "\uD83D\uDE80", c: "\u00E9", d: """""") }"#
+	let doc = AssertOkDoc(ParseDocument(okStr, limits), t)
+	var sawRocket = 0
+	var sawAccent = false
+	var sawEmpty = false
+	for i in 0..doc.values.Len() {
+		let v = doc.values[i]
+		match v.kind {
+			.Str => {
+				if v.text == "🚀" {
+					sawRocket += 1
+				} else if v.text == "é" {
+					sawAccent = true
+				} else if v.text == "" {
+					sawEmpty = true
+				}
+			}
+			_ => .()
+		}
+	}
+	t.Equal(sawRocket, 2)
+	ExpectTrue(t, sawAccent)
+	ExpectTrue(t, sawEmpty)
+
+	// Reject lone surrogates, out-of-range unicode escapes, invalid control bytes in block strings, float overflow.
+	AssertErrorKind(ParseDocument(#"{ echo(s: "\uD800\u0041") }"#, limits), .Syntax, t)
+	AssertErrorKind(ParseDocument(#"{ echo(s: "\uDC00") }"#, limits), .Syntax, t)
+	AssertErrorKind(ParseDocument(#"{ echo(s: "\u{D800}") }"#, limits), .Syntax, t)
+	AssertErrorKind(ParseDocument(#"{ echo(s: "\u{110000}") }"#, limits), .Syntax, t)
+	AssertErrorKind(ParseDocument(#"{ echo(s: "\u{}") }"#, limits), .Syntax, t)
+	AssertErrorKind(ParseDocument("{ echo(s: \"\"\"bad\x01ctrl\"\"\") }", limits), .Syntax, t)
+	AssertErrorKind(ParseDocument("{ echo(f: 1e9999) }", limits), .Syntax, t)
+	AssertErrorKind(ParseDocument("{ echo(i: 99999999999999999999999) }", limits), .Syntax, t)
+	AssertErrorKind(ParseDocument("query A { ping } query A { ping }", limits), .Validation, t)
+	AssertErrorKind(ParseDocument("{ ping } query Named { ping }", limits), .Validation, t)
+}

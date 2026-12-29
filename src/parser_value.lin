@@ -127,6 +127,9 @@ def Parser {
 					.Some(v) => v
 					.None => return .Err(GqlError.At(.Syntax, "invalid float literal", tok.line, tok.column))
 				}
+				if !math.IsFinite(fv) {
+					return .Err(GqlError.At(.Syntax, "float literal overflow", tok.line, tok.column))
+				}
 				let id = self.doc.values.Len() as NodeId
 				self.doc.values.Push(AstValue{
 					kind: .Float

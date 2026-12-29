@@ -198,6 +198,9 @@ def Lexer {
 			if b == 0u8 {
 				return .Err(GqlError.At(.Syntax, "unexpected NUL byte in block string", self.line, self.column))
 			}
+			if b < 0x20u8 && b != b'\t' && b != b'\n' && b != b'\r' {
+				return .Err(GqlError.At(.Syntax, "invalid control byte in block string", self.line, self.column))
+			}
 			if b == b'\\' && self.pos + 3 < self.len && self.bytes[self.pos + 1] == b'"' &&
 					self.bytes[self.pos + 2] == b'"' && self.bytes[self.pos + 3] == b'"' {
 				if self.pos > chunkStart {
