@@ -2,7 +2,7 @@
 //! Avoids recursive value enums by linking nodes through `NodeId = I32` indices.
 
 /// Index into one of `Document`'s flat arena lists, or `NO_NODE` when absent.
-pub type NodeId = I32
+pub alias NodeId = I32
 
 /// Sentinel index representing an absent arena child or sibling link.
 pub const NO_NODE: NodeId = -1i32

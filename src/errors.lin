@@ -182,4 +182,4 @@ def GraphQlResponse {
 }
 
 /// Synchronous GraphQL field resolver returning a JSON fragment string or a `GqlError`.
-pub type ResolverFn = (String, String) -> String ! GqlError
+pub alias ResolverFn = (String, String) -> String ! GqlError

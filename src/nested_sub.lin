@@ -3,10 +3,10 @@
 import std.json
 
 /// Resolver callback for a nested object or list field: `(parentJson, argsJson) -> fieldJson`.
-pub type NestedFieldResolver = (String, String) -> String ! GqlError
+pub alias NestedFieldResolver = (String, String) -> String ! GqlError
 
 /// Subscription stream handler emitting raw event JSON payloads via `emit`.
-pub type SubscriptionHandler = (String, (String) -> Unit) -> Unit ! GqlError
+pub alias SubscriptionHandler = (String, (String) -> Unit) -> Unit ! GqlError
 
 /// Extended GraphQL runtime supporting SDL introspection, nested object/list field
 /// resolvers, and Subscription stream dispatch under strict `GqlLimits`.
