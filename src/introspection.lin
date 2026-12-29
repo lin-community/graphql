@@ -1,0 +1,269 @@
+//! Standard GraphQL introspection JSON builders (`__schema`, `__type`, `__typename`).
+
+import std.json
+
+fun WriteQuotedOrNull(sb: StringBuilder, s: String) {
+	if s.Len() == 0 {
+		sb.Append("null")
+	} else {
+		sb.AppendByte(b'"')
+		sb.Append(json.EscapeString(s))
+		sb.AppendByte(b'"')
+	}
+}
+
+fun WriteTypeRefJson(sb: StringBuilder, model: SchemaModel, id: NodeId) {
+	if id < 0i32 || id as I64 >= model.typeRefs.Len() {
+		sb.Append("null")
+		return
+	}
+	let tr = model.typeRefs[id as I64]
+	match tr.kind {
+		.Named => {
+			sb.Append(#"{"kind":"SCALAR","name":""#)
+			sb.Append(json.EscapeString(tr.name))
+			sb.Append(#"","ofType":null}"#)
+			// Refine kind if defined in model.
+		}
+		.List => {
+			sb.Append(#"{"kind":"LIST","name":null,"ofType":"#)
+			WriteTypeRefJson(sb, model, tr.ofType)
+			sb.AppendByte(b'}')
+		}
+		.NonNull => {
+			sb.Append(#"{"kind":"NON_NULL","name":null,"ofType":"#)
+			WriteTypeRefJson(sb, model, tr.ofType)
+			sb.AppendByte(b'}')
+		}
+	}
+}
+
+fun WriteTypeRefJsonResolved(sb: StringBuilder, model: SchemaModel, id: NodeId) {
+	if id < 0i32 || id as I64 >= model.typeRefs.Len() {
+		sb.Append("null")
+		return
+	}
+	let tr = model.typeRefs[id as I64]
+	match tr.kind {
+		.Named => {
+			let kindStr = match model.FindType(tr.name) {
+				.Some(td) => td.kind.ToString()
+				.None => "SCALAR"
+			}
+			sb.Append(#"{"kind":""#)
+			sb.Append(kindStr)
+			sb.Append(#"","name":""#)
+			sb.Append(json.EscapeString(tr.name))
+			sb.Append(#"","ofType":null}"#)
+		}
+		.List => {
+			sb.Append(#"{"kind":"LIST","name":null,"ofType":"#)
+			WriteTypeRefJsonResolved(sb, model, tr.ofType)
+			sb.AppendByte(b'}')
+		}
+		.NonNull => {
+			sb.Append(#"{"kind":"NON_NULL","name":null,"ofType":"#)
+			WriteTypeRefJsonResolved(sb, model, tr.ofType)
+			sb.AppendByte(b'}')
+		}
+	}
+}
+
+fun WriteInputValueJson(sb: StringBuilder, model: SchemaModel, iv: SdlInputValue) {
+	sb.Append(#"{"name":""#)
+	sb.Append(json.EscapeString(iv.name))
+	sb.Append(#"","description":"#)
+	WriteQuotedOrNull(sb, iv.description)
+	sb.Append(#","type":"#)
+	WriteTypeRefJsonResolved(sb, model, iv.typeRef)
+	sb.Append(#","defaultValue":"#)
+	WriteQuotedOrNull(sb, iv.defaultValue)
+	sb.AppendByte(b'}')
+}
+
+/// Serializes a single `SdlTypeDef` to standard GraphQL introspection `__Type` JSON.
+pub fun IntrospectTypeJson(model: SchemaModel, name: String) -> String {
+	let td = match model.FindType(name) {
+		.Some(t) => t
+		.None => return "null"
+	}
+	let sb = StringBuilder.WithCapacity(256)
+	WriteFullTypeJson(sb, model, td)
+	sb.Build()
+}
+
+fun WriteFullTypeJson(sb: StringBuilder, model: SchemaModel, td: SdlTypeDef) {
+	sb.Append(#"{"kind":""#)
+	sb.Append(td.kind.ToString())
+	sb.Append(#"","name":""#)
+	sb.Append(json.EscapeString(td.name))
+	sb.Append(#"","description":"#)
+	WriteQuotedOrNull(sb, td.description)
+	// fields
+	if td.kind == .Object || td.kind == .Interface {
+		sb.Append(#","fields":["#)
+		for i in 0..td.fields.Len() {
+			if i > 0 {
+				sb.AppendByte(b',')
+			}
+			let f = td.fields[i]
+			sb.Append(#"{"name":""#)
+			sb.Append(json.EscapeString(f.name))
+			sb.Append(#"","description":"#)
+			WriteQuotedOrNull(sb, f.description)
+			sb.Append(#","args":["#)
+			for ai in 0..f.args.Len() {
+				if ai > 0 {
+					sb.AppendByte(b',')
+				}
+				WriteInputValueJson(sb, model, f.args[ai])
+			}
+			sb.Append(#"],"type":"#)
+			WriteTypeRefJsonResolved(sb, model, f.typeRef)
+			sb.Append(#","isDeprecated":false,"deprecationReason":null}"#)
+		}
+		sb.AppendByte(b']')
+	} else {
+		sb.Append(#","fields":null"#)
+	}
+	// inputFields
+	if td.kind == .InputObject {
+		sb.Append(#","inputFields":["#)
+		for i in 0..td.inputFields.Len() {
+			if i > 0 {
+				sb.AppendByte(b',')
+			}
+			WriteInputValueJson(sb, model, td.inputFields[i])
+		}
+		sb.AppendByte(b']')
+	} else {
+		sb.Append(#","inputFields":null"#)
+	}
+	// interfaces
+	if td.kind == .Object || td.kind == .Interface {
+		sb.Append(#","interfaces":["#)
+		for i in 0..td.interfaces.Len() {
+			if i > 0 {
+				sb.AppendByte(b',')
+			}
+			sb.Append(#"{"kind":"INTERFACE","name":""#)
+			sb.Append(json.EscapeString(td.interfaces[i]))
+			sb.Append(#"","ofType":null}"#)
+		}
+		sb.AppendByte(b']')
+	} else {
+		sb.Append(#","interfaces":null"#)
+	}
+	// enumValues
+	if td.kind == .Enum {
+		sb.Append(#","enumValues":["#)
+		for i in 0..td.enumValues.Len() {
+			if i > 0 {
+				sb.AppendByte(b',')
+			}
+			let ev = td.enumValues[i]
+			sb.Append(#"{"name":""#)
+			sb.Append(json.EscapeString(ev.name))
+			sb.Append(#"","description":"#)
+			WriteQuotedOrNull(sb, ev.description)
+			sb.Append(#","isDeprecated":false,"deprecationReason":null}"#)
+		}
+		sb.AppendByte(b']')
+	} else {
+		sb.Append(#","enumValues":null"#)
+	}
+	// possibleTypes
+	if td.kind == .Union {
+		sb.Append(#","possibleTypes":["#)
+		for i in 0..td.possibleTypes.Len() {
+			if i > 0 {
+				sb.AppendByte(b',')
+			}
+			sb.Append(#"{"kind":"OBJECT","name":""#)
+			sb.Append(json.EscapeString(td.possibleTypes[i]))
+			sb.Append(#"","ofType":null}"#)
+		}
+		sb.AppendByte(b']')
+	} else if td.kind == .Interface {
+		sb.Append(#","possibleTypes":["#)
+		var first = true
+		for cand in model.types {
+			if cand.kind == .Object {
+				for imp in cand.interfaces {
+					if imp == td.name {
+						if !first {
+							sb.AppendByte(b',')
+						}
+						sb.Append(#"{"kind":"OBJECT","name":""#)
+						sb.Append(json.EscapeString(cand.name))
+						sb.Append(#"","ofType":null}"#)
+						first = false
+						break
+					}
+				}
+			}
+		}
+		sb.AppendByte(b']')
+	} else {
+		sb.Append(#","possibleTypes":null"#)
+	}
+	sb.AppendByte(b'}')
+}
+
+/// Serializes the full GraphQL introspection `__schema` JSON document for `model`.
+pub fun IntrospectSchemaJson(model: SchemaModel) -> String {
+	let sb = StringBuilder.WithCapacity(512)
+	sb.Append(#"{"queryType":"#)
+	if model.FindType(model.queryTypeName) != .None {
+		sb.Append(#"{"name":""#)
+		sb.Append(json.EscapeString(model.queryTypeName))
+		sb.Append("\"}")
+	} else {
+		sb.Append("null")
+	}
+	sb.Append(#","mutationType":"#)
+	if model.FindType(model.mutationTypeName) != .None {
+		sb.Append(#"{"name":""#)
+		sb.Append(json.EscapeString(model.mutationTypeName))
+		sb.Append("\"}")
+	} else {
+		sb.Append("null")
+	}
+	sb.Append(#","subscriptionType":"#)
+	if model.FindType(model.subscriptionTypeName) != .None {
+		sb.Append(#"{"name":""#)
+		sb.Append(json.EscapeString(model.subscriptionTypeName))
+		sb.Append("\"}")
+	} else {
+		sb.Append("null")
+	}
+	sb.Append(#","types":["#)
+	for i in 0..model.types.Len() {
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		WriteFullTypeJson(sb, model, model.types[i])
+	}
+	sb.Append(#"],"directives":[]}"#)
+	sb.Build()
+}
+
+def Schema {
+	/// Registers standard `__schema` and `__type(name: String!)` introspection resolvers
+	/// backed by the parsed SDL `model`.
+	pub fun AttachIntrospection(var self, model: SchemaModel) {
+		self.AddQueryField("__schema", 1) { _argsJson, _ctxJson => .Ok(IntrospectSchemaJson(model)) }
+		self.AddQueryField("__type", 1) { argsJson, _ctxJson =>
+			match json.Parse(argsJson) {
+				.Ok(v) => {
+					let tName = v.GetStr("name") ?? ""
+					if tName.Len() == 0 {
+						return .Err(GqlError.New(.Validation, "__type requires non-empty argument 'name'"))
+					}
+					.Ok(IntrospectTypeJson(model, tName))
+				}
+				.Err(e) => .Err(GqlError.New(.Validation, "invalid __type args: " + e.ToString()))
+			}
+		}
+	}
+}

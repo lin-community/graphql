@@ -1,0 +1,582 @@
+//! Nested object/list field resolver execution and Subscription stream dispatch.
+
+import std.json
+
+/// Resolver callback for a nested object or list field: `(parentJson, argsJson) -> fieldJson`.
+pub type NestedFieldResolver = (String, String) -> String ! GqlError
+
+/// Subscription stream handler emitting raw event JSON payloads via `emit`.
+pub type SubscriptionHandler = (String, (String) -> Unit) -> Unit ! GqlError
+
+/// Extended GraphQL runtime supporting SDL introspection, nested object/list field
+/// resolvers, and Subscription stream dispatch under strict `GqlLimits`.
+pub struct GraphQlEngine {
+	pub schema: Schema
+	pub model: ?SchemaModel
+	nestedResolvers: Map[String, NestedFieldResolver]
+	subscriptionHandlers: Map[String, SubscriptionHandler]
+	subscriptionComplexity: Map[String, I64]
+}
+
+fun NestedKey(typeName: String, fieldName: String) -> String {
+	typeName.Len().ToString() + ":" + typeName + ":" + fieldName
+}
+
+def GraphQlEngine {
+	/// Creates a `GraphQlEngine` wrapping `schema` and an optional SDL `SchemaModel`.
+	/// Automatically registers `__schema` and `__type` when `model` is `.Some(...)`.
+	pub fun New(schema: Schema, model: ?SchemaModel) -> GraphQlEngine {
+		var s = schema
+		if let .Some(m) = model {
+			s.AttachIntrospection(m)
+		}
+		GraphQlEngine{
+			schema: s
+			model: model
+			nestedResolvers: Map.New()
+			subscriptionHandlers: Map.New()
+			subscriptionComplexity: Map.New()
+		}
+	}
+
+	/// Registers a resolver for `typeName.fieldName` invoked on nested objects and list items.
+	pub fun AddTypeFieldResolver(var self, typeName: String, fieldName: String, resolver: NestedFieldResolver) {
+		self.nestedResolvers.Set(NestedKey(typeName, fieldName), resolver)
+	}
+
+	/// Registers a root `Subscription` field handler emitting event JSON strings.
+	pub fun AddSubscriptionField(var self, name: String, complexity: I64, handler: SubscriptionHandler) {
+		let w = if complexity < 0 { 0 } else { complexity }
+		self.subscriptionHandlers.Set(name, handler)
+		self.subscriptionComplexity.Set(name, w)
+	}
+
+	/// Executes a query or mutation with nested object/list resolver support.
+	pub fun Execute(self, req: GraphQlRequest, limits: GqlLimits) -> GraphQlResponse {
+		let errors: List[GqlError] = List.New()
+		match limits.Validate() {
+			.Ok(_) => {}
+			.Err(e) => {
+				errors.Push(e)
+				return GraphQlResponse{ dataJson: "null"; errors: errors }
+			}
+		}
+		let doc = match ParseDocumentRaw(req.query, limits) {
+			.Ok(d) => d
+			.Err(e) => {
+				errors.Push(e)
+				return GraphQlResponse{ dataJson: "null"; errors: errors }
+			}
+		}
+		let opIdx = match SelectOperation(doc, req.operationName) {
+			.Ok(i) => i
+			.Err(e) => {
+				errors.Push(e)
+				return GraphQlResponse{ dataJson: "null"; errors: errors }
+			}
+		}
+		match ValidateOperationWithSchema(doc, opIdx, limits, self.schema.queryComplexity, self.schema.mutationComplexity) {
+			.Ok(_) => {}
+			.Err(e) => {
+				errors.Push(e)
+				return GraphQlResponse{ dataJson: "null"; errors: errors }
+			}
+		}
+		let op = doc.operations[opIdx]
+		if op.kind == .Subscription {
+			errors.Push(GqlError.At(.Validation, "use Subscribe() for subscription operations", op.line, op.column))
+			return GraphQlResponse{ dataJson: "null"; errors: errors }
+		}
+		let rawVars = match ParseVariablesJson(req.variablesJson, limits.maxDepth) {
+			.Ok(m) => m
+			.Err(e) => {
+				errors.Push(e)
+				return GraphQlResponse{ dataJson: "null"; errors: errors }
+			}
+		}
+		let vars = match ResolveOperationVars(doc, op, rawVars) {
+			.Ok(m) => m
+			.Err(e) => {
+				errors.Push(e)
+				return GraphQlResponse{ dataJson: "null"; errors: errors }
+			}
+		}
+		let fields = if op.kind == .Mutation {
+			self.schema.mutationFields
+		} else {
+			self.schema.queryFields
+		}
+		let rootType = if op.kind == .Mutation {
+			"Mutation"
+		} else {
+			"Query"
+		}
+		let sb = StringBuilder.WithCapacity(128)
+		sb.AppendByte(b'{')
+		_ = ExecNestedRoot(self, doc, op.selectionRoot, fields, rootType, vars, limits, sb, errors, true)
+		sb.AppendByte(b'}')
+		GraphQlResponse{ dataJson: sb.Build(); errors: errors }
+	}
+
+	/// Validates and dispatches a `subscription` operation, projecting each emitted event
+	/// JSON payload through the selection set and delivering it to `onEvent`.
+	/// Returns the number of events delivered.
+	pub fun Subscribe(
+		self,
+		req: GraphQlRequest,
+		limits: GqlLimits,
+		onEvent: (GraphQlResponse) -> Unit,
+	) -> I64 ! GqlError {
+		try limits.Validate()
+		let doc = try ParseDocumentRaw(req.query, limits)
+		let opIdx = try SelectOperation(doc, req.operationName)
+		let op = doc.operations[opIdx]
+		if op.kind != .Subscription {
+			return .Err(GqlError.At(.Validation, "Subscribe() requires a subscription operation", op.line, op.column))
+		}
+		let rawVars = try ParseVariablesJson(req.variablesJson, limits.maxDepth)
+		let vars = try ResolveOperationVars(doc, op, rawVars)
+		// Validate single root subscription field per GraphQL spec.
+		let selId = op.selectionRoot
+		if selId == NO_NODE {
+			return .Err(GqlError.At(.Validation, "subscription must select a root field", op.line, op.column))
+		}
+		let sel = doc.selections[selId as I64]
+		if sel.nextSibling != NO_NODE {
+			return .Err(GqlError.At(.Validation, "subscription must select exactly one root field", sel.line, sel.column))
+		}
+		if sel.kind != .Field {
+			return .Err(GqlError.At(.Validation, "subscription root selection must be a field", sel.line, sel.column))
+		}
+		let handler = match self.subscriptionHandlers.Get(sel.name) {
+			.Some(h) => h
+			.None => return .Err(GqlError.At(.Validation, "unknown subscription field '" + sel.name + "'", sel.line, sel.column))
+		}
+		let argsJson = BuildArgsJson(doc, sel.argsStart, sel.argsCount, vars)
+		let respKey = if sel.alias.Len() > 0 {
+			sel.alias
+		} else {
+			sel.name
+		}
+		let delivered = box 0
+		try handler(argsJson) { eventJson =>
+			let errs: List[GqlError] = []
+			let sb = StringBuilder.WithCapacity(eventJson.Len() + 32)
+			sb.AppendByte(b'{')
+			_ = WriteJsonFieldKey(sb, respKey, true)
+			if sel.firstChild != NO_NODE {
+				let depth = if limits.maxDepth < 1 {
+					1
+				} else {
+					limits.maxDepth
+				}
+				match json.ParseWith(eventJson, json.ParseConfig{ allowDuplicateKeys: false; maxDepth: depth }) {
+					.Ok(parsed) => ProjectNestedValue(
+						self,
+						doc,
+						sel.firstChild,
+						parsed,
+						ResolveReturnTypeName(self.model, "Subscription", sel.name),
+						vars,
+						2,
+						limits,
+						sb,
+						errs,
+					)
+					.Err(e) => {
+						errs.Push(GqlError.New(.Execution, "invalid subscription event JSON: " + e.ToString()))
+						sb.Append("null")
+					}
+				}
+			} else {
+				sb.Append(if eventJson.Len() == 0 {
+					"null"
+				} else {
+					eventJson
+				})
+			}
+			sb.AppendByte(b'}')
+			onEvent(GraphQlResponse{ dataJson: sb.Build(); errors: errs })
+			*delivered += 1
+		}
+		.Ok(*delivered)
+	}
+}
+
+fun UnwrapNamedType(model: SchemaModel, id: NodeId) -> String {
+	if id < 0i32 || id as I64 >= model.typeRefs.Len() {
+		return ""
+	}
+	let tr = model.typeRefs[id as I64]
+	match tr.kind {
+		.Named => tr.name
+		_ => UnwrapNamedType(model, tr.ofType)
+	}
+}
+
+fun ResolveReturnTypeName(modelOpt: ?SchemaModel, parentType: String, fieldName: String) -> String {
+	let model = match modelOpt {
+		.Some(m) => m
+		.None => return ""
+	}
+	let td = match model.FindType(parentType) {
+		.Some(t) => t
+		.None => return ""
+	}
+	for f in td.fields {
+		if f.name == fieldName {
+			return UnwrapNamedType(model, f.typeRef)
+		}
+	}
+	""
+}
+
+fun ProjectNestedValue(
+	engine: GraphQlEngine,
+	doc: Document,
+	selRoot: NodeId,
+	value: json.Value,
+	typeName: String,
+	vars: Map[String, json.Value],
+	depth: I64,
+	limits: GqlLimits,
+	sb: StringBuilder,
+	errors: List[GqlError],
+) {
+	if depth > limits.maxDepth {
+		errors.Push(GqlError.New(.LimitExceeded, "response projection exceeds maxDepth"))
+		sb.Append("null")
+		return
+	}
+	match value {
+		.Null => sb.Append("null")
+		.Arr(items) => {
+			sb.AppendByte(b'[')
+			for i in 0..items.Len() {
+				if i > 0 {
+					sb.AppendByte(b',')
+				}
+				ProjectNestedValue(engine, doc, selRoot, items[i], typeName, vars, depth, limits, sb, errors)
+			}
+			sb.AppendByte(b']')
+		}
+		.Obj(entries) => {
+			let parentJson = value.Stringify()
+			let resolvedType = match entries.Get("__typename") {
+				.Some(tv) => tv.AsStr() ?? typeName
+				.None => typeName
+			}
+			sb.AppendByte(b'{')
+			_ = ProjectNestedObject(
+				engine,
+				doc,
+				selRoot,
+				entries,
+				parentJson,
+				resolvedType,
+				vars,
+				depth,
+				limits,
+				sb,
+				errors,
+				true,
+			)
+			sb.AppendByte(b'}')
+		}
+		_ => sb.Append(value.Stringify())
+	}
+}
+
+fun ProjectNestedObject(
+	engine: GraphQlEngine,
+	doc: Document,
+	selRoot: NodeId,
+	entries: Map[String, json.Value],
+	parentJson: String,
+	typeName: String,
+	vars: Map[String, json.Value],
+	depth: I64,
+	limits: GqlLimits,
+	sb: StringBuilder,
+	errors: List[GqlError],
+	firstIn: Bool,
+) -> Bool {
+	var first = firstIn
+	var cur = selRoot
+	for cur != NO_NODE {
+		let node = doc.selections[cur as I64]
+		let inc = match ShouldIncludeSelection(doc, node.dirsStart, node.dirsCount, vars) {
+			.Ok(b) => b
+			.Err(e) => {
+				errors.Push(e)
+				false
+			}
+		}
+		if inc {
+			match node.kind {
+				.Field => {
+					let respKey = if node.alias.Len() > 0 {
+						node.alias
+					} else {
+						node.name
+					}
+					first = WriteJsonFieldKey(sb, respKey, first)
+					if node.name == "__typename" {
+						sb.AppendByte(b'"')
+						sb.Append(json.EscapeString(typeName))
+						sb.AppendByte(b'"')
+					} else {
+						let nestedOpt = if typeName.Len() > 0 {
+							engine.nestedResolvers.Get(NestedKey(typeName, node.name))
+						} else {
+							.None
+						}
+						if let .Some(resolver) = nestedOpt {
+							let argsJson = BuildArgsJson(doc, node.argsStart, node.argsCount, vars)
+							match resolver(parentJson, argsJson) {
+								.Ok(rawJson) => {
+									if rawJson.Len() == 0 {
+										sb.Append("null")
+									} else if node.firstChild != NO_NODE {
+										let jDepth = if limits.maxDepth < 1 {
+											1
+										} else {
+											limits.maxDepth
+										}
+										match json.ParseWith(
+											rawJson,
+											json.ParseConfig{ allowDuplicateKeys: false; maxDepth: jDepth },
+										) {
+											.Ok(parsed) => ProjectNestedValue(
+												engine,
+												doc,
+												node.firstChild,
+												parsed,
+												ResolveReturnTypeName(engine.model, typeName, node.name),
+												vars,
+												depth + 1,
+												limits,
+												sb,
+												errors,
+											)
+											.Err(e) => {
+												errors.Push(GqlError.At(
+													.Execution,
+													"nested resolver invalid JSON: " + e.ToString(),
+													node.line,
+													node.column,
+												))
+												sb.Append("null")
+											}
+										}
+									} else {
+										sb.Append(rawJson)
+									}
+								}
+								.Err(e) => {
+									errors.Push(GqlError.At(e.kind, e.message, node.line, node.column))
+									sb.Append("null")
+								}
+							}
+						} else {
+							match entries.Get(node.name) {
+								.Some(v) => {
+									if node.firstChild != NO_NODE {
+										ProjectNestedValue(
+											engine,
+											doc,
+											node.firstChild,
+											v,
+											ResolveReturnTypeName(engine.model, typeName, node.name),
+											vars,
+											depth + 1,
+											limits,
+											sb,
+											errors,
+										)
+									} else {
+										sb.Append(v.Stringify())
+									}
+								}
+								.None => sb.Append("null")
+							}
+						}
+					}
+				}
+				.InlineFragment => {
+					if node.typeCondition.Len() == 0 || node.typeCondition == typeName {
+						first = ProjectNestedObject(
+							engine,
+							doc,
+							node.firstChild,
+							entries,
+							parentJson,
+							typeName,
+							vars,
+							depth + 1,
+							limits,
+							sb,
+							errors,
+							first,
+						)
+					}
+				}
+				.FragmentSpread => {
+					match doc.fragmentIndex.Get(node.name) {
+						.Some(fIdx) => {
+							let frag = doc.fragments[fIdx as I64]
+							first = ProjectNestedObject(
+								engine,
+								doc,
+								frag.selectionRoot,
+								entries,
+								parentJson,
+								typeName,
+								vars,
+								depth,
+								limits,
+								sb,
+								errors,
+								first,
+							)
+						}
+						.None => errors.Push(GqlError.At(.Validation, "unknown fragment '" + node.name + "'", node.line, node.column))
+					}
+				}
+			}
+		}
+		cur = node.nextSibling
+	}
+	first
+}
+
+fun ExecNestedRoot(
+	engine: GraphQlEngine,
+	doc: Document,
+	selRoot: NodeId,
+	fields: Map[String, FieldDef],
+	typeName: String,
+	vars: Map[String, json.Value],
+	limits: GqlLimits,
+	sb: StringBuilder,
+	errors: List[GqlError],
+	firstIn: Bool,
+) -> Bool {
+	var first = firstIn
+	var cur = selRoot
+	for cur != NO_NODE {
+		let node = doc.selections[cur as I64]
+		let inc = match ShouldIncludeSelection(doc, node.dirsStart, node.dirsCount, vars) {
+			.Ok(b) => b
+			.Err(e) => {
+				errors.Push(e)
+				false
+			}
+		}
+		if inc {
+			match node.kind {
+				.Field => {
+					let respKey = if node.alias.Len() > 0 {
+						node.alias
+					} else {
+						node.name
+					}
+					first = WriteJsonFieldKey(sb, respKey, first)
+					if node.name == "__typename" {
+						sb.AppendByte(b'"')
+						sb.Append(typeName)
+						sb.AppendByte(b'"')
+					} else {
+						match fields.Get(node.name) {
+							.Some(fdef) => {
+								let argsJson = BuildArgsJson(doc, node.argsStart, node.argsCount, vars)
+								let resolver = fdef.resolver
+								match resolver(argsJson, "{}") {
+									.Ok(rawJson) => {
+										if rawJson.Len() == 0 {
+											sb.Append("null")
+										} else if node.firstChild != NO_NODE {
+											let jDepth = if limits.maxDepth < 1 {
+												1
+											} else {
+												limits.maxDepth
+											}
+											match json.ParseWith(
+												rawJson,
+												json.ParseConfig{ allowDuplicateKeys: false; maxDepth: jDepth },
+											) {
+												.Ok(parsed) => ProjectNestedValue(
+													engine,
+													doc,
+													node.firstChild,
+													parsed,
+													ResolveReturnTypeName(engine.model, typeName, node.name),
+													vars,
+													2,
+													limits,
+													sb,
+													errors,
+												)
+												.Err(e) => {
+													errors.Push(GqlError.At(
+														.Execution,
+														"resolver returned invalid JSON: " + e.ToString(),
+														node.line,
+														node.column,
+													))
+													sb.Append("null")
+												}
+											}
+										} else {
+											sb.Append(rawJson)
+										}
+									}
+									.Err(e) => {
+										errors.Push(GqlError.At(e.kind, e.message, node.line, node.column))
+										sb.Append("null")
+									}
+								}
+							}
+							.None => {
+								errors.Push(GqlError.At(
+									.Validation,
+									"unknown field '" + node.name + "' on " + typeName,
+									node.line,
+									node.column,
+								))
+								sb.Append("null")
+							}
+						}
+					}
+				}
+				.InlineFragment => {
+					if node.typeCondition.Len() == 0 || node.typeCondition == typeName {
+						first = ExecNestedRoot(engine, doc, node.firstChild, fields, typeName, vars, limits, sb, errors, first)
+					}
+				}
+				.FragmentSpread => {
+					match doc.fragmentIndex.Get(node.name) {
+						.Some(fIdx) => {
+							let frag = doc.fragments[fIdx as I64]
+							first = ExecNestedRoot(
+								engine,
+								doc,
+								frag.selectionRoot,
+								fields,
+								typeName,
+								vars,
+								limits,
+								sb,
+								errors,
+								first,
+							)
+						}
+						.None => errors.Push(GqlError.At(.Validation, "unknown fragment '" + node.name + "'", node.line, node.column))
+					}
+				}
+			}
+		}
+		cur = node.nextSibling
+	}
+	first
+}

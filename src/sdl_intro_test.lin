@@ -1,0 +1,183 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.json
+import std.testing
+
+const SAMPLE_SDL: String = """
+	scalar DateTime
+
+	enum Role {
+	  ADMIN
+	  USER
+	}
+
+	interface Node {
+	  id: ID!
+	}
+
+	type User implements Node {
+	  id: ID!
+	  name: String!
+	  role: Role!
+	  posts(limit: Int = 5): [Post!]!
+	}
+
+	type Post implements Node {
+	  id: ID!
+	  title: String!
+	}
+
+	union SearchHit = User | Post
+
+	input CreateUserInput {
+	  name: String!
+	  role: Role = USER
+	}
+
+	type Query {
+	  user(id: ID!): User
+	  users: [User!]!
+	}
+
+	type Subscription {
+	  postAdded(authorId: ID!): Post!
+	}
+	"""
+
+@Test
+fun TestParseSchemaSdlAndLimits(t: ^testing.Test) {
+	let model = match ParseSchemaSdl(SAMPLE_SDL, GqlLimits.Default()) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("ParseSchemaSdl failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(model.FindType("DateTime") != .None, "expected scalar DateTime")
+	t.Assert(model.FindType("Role") != .None, "expected enum Role")
+	t.Assert(model.FindType("Node") != .None, "expected interface Node")
+	t.Assert(model.FindType("SearchHit") != .None, "expected union SearchHit")
+	t.Assert(model.FindType("CreateUserInput") != .None, "expected input CreateUserInput")
+	match model.FindType("User") {
+		.Some(u) => {
+			t.Equal(u.fields.Len(), 4)
+			t.Equal(u.interfaces.Len(), 1)
+			t.Equal(u.interfaces[0], "Node")
+			t.Equal(model.FormatTypeRef(u.fields[3].typeRef), "[Post!]!")
+			t.Equal(u.fields[3].args.Len(), 1)
+			t.Equal(u.fields[3].args[0].name, "limit")
+		}
+		.None => t.Fail("missing User type")
+	}
+
+	// Deeply nested list type rejected by maxDepth
+	var deep = "type Q { x: "
+	for _ in 0..24 {
+		deep = deep + "["
+	}
+	deep = deep + "String"
+	for _ in 0..24 {
+		deep = deep + "]"
+	}
+	deep = deep + " }"
+	match ParseSchemaSdl(deep, GqlLimits.Default()) {
+		.Ok(_) => t.Fail("deep SDL nesting must fail")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+	// Duplicate type rejected
+	match ParseSchemaSdl("type A { id: ID }\ntype A { name: String }", GqlLimits.Default()) {
+		.Ok(_) => t.Fail("duplicate SDL type must fail")
+		.Err(_) => {}
+	}
+}
+
+@Test
+fun TestIntrospectionNestedResolversAndSubscriptions(t: ^testing.Test) {
+	let model = match ParseSchemaSdl(SAMPLE_SDL, GqlLimits.Default()) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var schema = Schema.New()
+	schema.AddQueryField("users", 2) { _a, _c =>
+		.Ok(#"[{"id":"u1","name":"Alice","role":"ADMIN"},{"id":"u2","name":"Bob","role":"USER"}]"#)
+	}
+	var engine = GraphQlEngine.New(schema, .Some(model))
+	engine.AddTypeFieldResolver("User", "posts") { parentJson, argsJson =>
+		let p = match json.Parse(parentJson) {
+			.Ok(v) => v
+			.Err(e) => return .Err(GqlError.New(.Execution, e.ToString()))
+		}
+		let uid = p.GetStr("id") ?? ""
+		_ = argsJson
+		.Ok(#"[{"id":""# + uid + #"-p1","title":"Hello "# + uid + "\"}]")
+	}
+	engine.AddSubscriptionField("postAdded", 1) { argsJson, emit =>
+		let a = match json.Parse(argsJson) {
+			.Ok(v) => v
+			.Err(e) => return .Err(GqlError.New(.Execution, e.ToString()))
+		}
+		let aid = a.GetStr("authorId") ?? "0"
+		emit(#"{"id":"p1","title":"First by "# + aid + "\"}")
+		emit(#"{"id":"p2","title":"Second by "# + aid + "\"}")
+		.Ok(.())
+	}
+
+	// 1. Introspection: __schema, __type, __typename
+	let introResp = engine.Execute(
+		GraphQlRequest{
+			query: #"{ __typename __schema { queryType { name } } __type(name: "User") { kind name fields { name } } }"#
+		},
+		GqlLimits.Default(),
+	)
+	t.Equal(introResp.errors.Len(), 0)
+	let introJson = match json.Parse(introResp.ToJson()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("invalid introspection JSON: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(introJson.Get("data")?.GetStr("__typename") ?? "", "Query")
+	t.Equal(introJson.Get("data")?.Get("__schema")?.Get("queryType")?.GetStr("name") ?? "", "Query")
+	t.Equal(introJson.Get("data")?.Get("__type")?.GetStr("kind") ?? "", "OBJECT")
+
+	// 2. Nested object/list resolver execution
+	let nestedResp = engine.Execute(
+		GraphQlRequest{
+			query: "{ users { __typename id name posts(limit: 2) { id title } } }"
+		},
+		GqlLimits.Default(),
+	)
+	t.Equal(nestedResp.errors.Len(), 0)
+	let nestedJson = nestedResp.ToJson()
+	t.Assert(nestedJson.Contains("Hello u1"), "expected nested post for u1")
+	t.Assert(nestedJson.Contains("Hello u2"), "expected nested post for u2")
+	t.Assert(nestedJson.Contains(#""__typename":"User""#), "expected nested __typename User")
+
+	// 3. Subscription stream dispatch
+	let events: List[String] = []
+	let count = match engine.Subscribe(
+		GraphQlRequest{ query: #"subscription { postAdded(authorId: "u9") { id title } }"# },
+		GqlLimits.Default(),
+		ev => events.Push(ev.ToJson()),
+	) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("Subscribe failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(count, 2)
+	t.Equal(events.Len(), 2)
+	t.Assert(events[0].Contains("First by u9"), "expected first subscription event")
+	t.Assert(events[1].Contains("Second by u9"), "expected second subscription event")
+
+	// Wrong operation kind rejected by Subscribe
+	match engine.Subscribe(GraphQlRequest{ query: "{ users { id } }" }, GqlLimits.Default(), _ev => {}) {
+		.Ok(_) => t.Fail("Subscribe must reject query operations")
+		.Err(e) => t.Assert(e.kind == .Validation)
+	}
+}
