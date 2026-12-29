@@ -1,6 +1,8 @@
 # graphql
 
-Zero-dependency pure-Lin Sans-IO GraphQL (October 2021) lexer, flat-arena parser, fragment-expanding DoS validator, and immutable schema executor for [Lin](https://github.com/linlang-dev/lin) (`>=0.20.0`).
+English | [简体中文](README.zh-CN.md)
+
+Zero-dependency pure-Lin Sans-IO GraphQL (October 2021) lexer, flat-arena parser, fragment-expanding DoS validator, SDL parser, schema introspection, nested field resolver engine, and subscription support for [Lin](https://github.com/linlang-dev/lin) (`>=0.22.0`).
 
 ## Features
 
@@ -8,6 +10,18 @@ Zero-dependency pure-Lin Sans-IO GraphQL (October 2021) lexer, flat-arena parser
 - **Flat-arena AST**: stores operations, fragments, selections, values, arguments, directives, and variable definitions in contiguous `List` arenas linked by `NodeId = I32` (no recursive value enums).
 - **Post-expansion DoS validator**: runs 3-color DFS fragment cycle detection (`.CycleDetected`) across all fragments before strictly enforcing `maxBytes`, `maxDepth`, `maxNodes`, `maxAliases`, and `maxComplexity` **after** named fragment expansion.
 - **Immutable schema executor**: `Schema.Execute` takes read-only `self` with zero locks, supporting queries, mutations, variables with defaults and non-null checks, aliases, inline/named fragments, `@include`/`@skip`, `__typename`, nested JSON selection projection, and standard `{ "data": ..., "errors": [...] }` envelopes.
+- **SDL parser (`src/sdl.lin`)**: `ParseSchemaSdl(sdl, limits)` builds a `SchemaModel` supporting `Scalar`, `Object`, `Interface`, `Union`, `Enum`, and `InputObject` definitions (`FindType`, `FormatTypeRef`).
+- **Schema introspection (`src/introspection.lin`)**: `IntrospectSchemaJson`, `IntrospectTypeJson`, and `AttachIntrospection` expose `__schema` / `__type` metadata from a `SchemaModel`.
+- **Nested field resolvers & subscriptions (`src/nested_sub.lin`)**: `GraphQlEngine` wraps `Schema` with per-type nested field resolvers (`AddTypeFieldResolver`) and push-style subscription dispatch (`AddSubscriptionField`, `Subscribe`).
+
+## Installation
+
+Add `lin-community/graphql` to your `lin.toml`:
+
+```toml
+[dependencies]
+"lin-community/graphql" = "0.1.2"
+```
 
 ## Quick Start
 
@@ -77,10 +91,8 @@ Measured with `lin bench . --samples 5 --time 200ms` on `lin 0.20.2` (`aarch64-m
 
 ## Known Limitations
 
-- Synchronous field resolvers only (no async DataLoader batching or `graphql-ws` subscriptions).
-- Executing a `subscription` operation returns a structured `Validation` error.
-- No GraphQL Schema Definition Language (SDL) parser, schema introspection (`__schema`/`__type`), or Federation support.
-- Nested selection projection operates on the JSON document returned by a root resolver rather than invoking per-nested-field resolvers.
+- Synchronous field resolvers and callback-based `Subscribe` only (no async DataLoader batching, `graphql-ws` wire transport, or Federation).
+- Calling `Schema.Execute` directly on a `subscription` operation returns a structured `Validation` error; use `GraphQlEngine.Subscribe` to dispatch subscription handlers.
 
 ## License
 

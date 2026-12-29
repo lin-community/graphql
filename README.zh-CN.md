@@ -1,6 +1,8 @@
 # graphql
 
-零依赖纯 [Lin](https://github.com/linlang-dev/lin)（`>=0.20.0`）Sans-IO GraphQL（October 2021）词法器、扁平 Arena 解析器、片段展开防 DoS 校验器与不可变 Schema 执行器。
+[English](README.md) | 简体中文
+
+零依赖纯 [Lin](https://github.com/linlang-dev/lin)（`>=0.22.0`）Sans-IO GraphQL（October 2021）词法器、扁平 Arena 解析器、片段展开防 DoS 校验器、SDL 解析器、Schema 自省、嵌套解析器引擎与订阅支持。
 
 ## 核心特性
 
@@ -8,6 +10,18 @@
 - **扁平 Arena AST**：操作、片段、选择集、输入值、参数、指令与变量定义全部存入扁平 `List` 池并通过 `NodeId = I32` 索引连接，杜绝值类型递归枚举。
 - **片段展开后防 DoS 校验**：先执行全片段三色 DFS 环检测（返回 `.CycleDetected`），再在**命名片段展开之后**严格计数并拦截 `maxBytes`、`maxDepth`、`maxNodes`、`maxAliases` 与 `maxComplexity`。
 - **不可变 Schema 执行器**：`Schema.Execute` 以只读 `self` 运行且零锁竞争，支持查询、变更、变量默认值与非空校验、别名、内联与命名片段、`@include`/`@skip`、`__typename`、嵌套 JSON 选择集投影以及标准 `{ "data": ..., "errors": [...] }` 信封输出。
+- **SDL 解析器（`src/sdl.lin`）**：`ParseSchemaSdl(sdl, limits)` 构建 `SchemaModel`，覆盖 `Scalar`、`Object`、`Interface`、`Union`、`Enum` 与 `InputObject` 定义（`FindType`、`FormatTypeRef`）。
+- **Schema 自省（`src/introspection.lin`）**：`IntrospectSchemaJson`、`IntrospectTypeJson` 与 `AttachIntrospection` 基于 `SchemaModel` 输出 `__schema` / `__type` 元数据。
+- **嵌套字段解析器与订阅（`src/nested_sub.lin`）**：`GraphQlEngine` 在 `Schema` 之上提供按类型的嵌套字段解析器（`AddTypeFieldResolver`）与回调式订阅分发（`AddSubscriptionField`、`Subscribe`）。
+
+## 安装
+
+在 `lin.toml` 中添加依赖：
+
+```toml
+[dependencies]
+"lin-community/graphql" = "0.1.2"
+```
 
 ## 快速上手
 
@@ -77,10 +91,8 @@ match graphql.ParseDocument("{ ping }", limits) {
 
 ## Known Limitations
 
-- 仅支持同步字段解析器（不含异步 DataLoader 批处理调度与 `graphql-ws` 订阅推送）。
-- 执行 `subscription` 操作时返回结构化 `Validation` 错误。
-- 不含 GraphQL Schema SDL 解析、`__schema`/`__type` 自省与 Federation 联邦网关支持。
-- 嵌套子选择集投影直接作用于根解析器返回的 JSON 文档，不会逐层触发嵌套字段解析器回调。
+- 仅支持同步字段解析器与回调式 `Subscribe`（不含异步 DataLoader 批处理、`graphql-ws` 网络传输层与 Federation 联邦网关）。
+- 直接通过 `Schema.Execute` 执行 `subscription` 操作时返回结构化 `Validation` 错误；订阅请使用 `GraphQlEngine.Subscribe`。
 
 ## 许可证
 
