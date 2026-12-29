@@ -78,18 +78,24 @@ def Schema {
 			errors.Push(GqlError.At(.Validation, "subscriptions are not supported", op.line, op.column))
 			return GraphQlResponse{ dataJson: "null"; errors: errors }
 		}
-		let rawVars = match ParseVariablesJson(req.variablesJson, limits.maxDepth) {
-			.Ok(m) => m
-			.Err(e) => {
-				errors.Push(e)
-				return GraphQlResponse{ dataJson: "null"; errors: errors }
+		var varsOpt: ?Map[String, json.Value] = .None
+		if op.varsCount > 0i32 || req.variablesJson.Len() > 0 {
+			let rawVars = match ParseVariablesJson(req.variablesJson, limits.maxDepth) {
+				.Ok(m) => m
+				.Err(e) => {
+					errors.Push(e)
+					return GraphQlResponse{ dataJson: "null"; errors: errors }
+				}
 			}
-		}
-		let vars = match ResolveOperationVars(doc, op, rawVars) {
-			.Ok(m) => m
-			.Err(e) => {
-				errors.Push(e)
-				return GraphQlResponse{ dataJson: "null"; errors: errors }
+			if op.varsCount > 0i32 {
+				let resolved = match ResolveOperationVars(doc, op, rawVars) {
+					.Ok(m) => m
+					.Err(e) => {
+						errors.Push(e)
+						return GraphQlResponse{ dataJson: "null"; errors: errors }
+					}
+				}
+				varsOpt = .Some(resolved)
 			}
 		}
 		let fields = if op.kind == .Mutation {
@@ -105,7 +111,7 @@ def Schema {
 		let sb = StringBuilder.WithCapacity(128)
 		sb.AppendByte(b'{')
 		var first = true
-		first = ExecuteRootSelections(doc, op.selectionRoot, fields, typeName, vars, limits, sb, errors, first)
+		first = ExecuteRootSelectionsOpt(doc, op.selectionRoot, fields, typeName, varsOpt, limits, sb, errors, first)
 		sb.AppendByte(b'}')
 		GraphQlResponse{ dataJson: sb.Build(); errors: errors }
 	}
@@ -463,12 +469,30 @@ fun BuildArgsJson(doc: Document, argsStart: I32, argsCount: I32, vars: Map[Strin
 	sb.Build()
 }
 
+@NoGC
+fun NeedsJsonKeyEscape(bs: Slice[U8]) -> Bool {
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b < 0x20u8 || b == b'"' || b == b'\\' {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
 fun WriteJsonFieldKey(sb: StringBuilder, key: String, first: Bool) -> Bool {
 	if !first {
 		sb.AppendByte(b',')
 	}
 	sb.AppendByte(b'"')
-	sb.Append(json.EscapeString(key))
+	if NeedsJsonKeyEscape(key.Bytes()) {
+		sb.Append(json.EscapeString(key))
+	} else {
+		sb.Append(key)
+	}
 	sb.Append("\":")
 	false
 }
@@ -564,6 +588,162 @@ fun ProjectObjectSelection(
 								entries,
 								vars,
 								depth,
+								limits,
+								sb,
+								errors,
+								first,
+							)
+						}
+						.None => errors.Push(GqlError.At(.Validation, "unknown fragment '" + node.name + "'", node.line, node.column))
+					}
+				}
+			}
+		}
+		cur = node.nextSibling
+	}
+	first
+}
+
+fun ExecuteRootSelectionsOpt(
+	doc: Document,
+	selRoot: NodeId,
+	fields: Map[String, FieldDef],
+	typeName: String,
+	varsOpt: ?Map[String, json.Value],
+	limits: GqlLimits,
+	sb: StringBuilder,
+	errors: List[GqlError],
+	firstIn: Bool,
+) -> Bool {
+	var first = firstIn
+	var cur = selRoot
+	for cur != NO_NODE {
+		let node = doc.selections[cur as I64]
+		var inc = true
+		if node.dirsCount > 0i32 {
+			let varsMap = match varsOpt {
+				.Some(m) => m
+				.None => Map[String, json.Value].New()
+			}
+			inc = match ShouldIncludeSelection(doc, node.dirsStart, node.dirsCount, varsMap) {
+				.Ok(b) => b
+				.Err(e) => {
+					errors.Push(e)
+					false
+				}
+			}
+		}
+		if inc {
+			match node.kind {
+				.Field => {
+					let respKey = if node.alias.Len() > 0 {
+						node.alias
+					} else {
+						node.name
+					}
+					first = WriteJsonFieldKey(sb, respKey, first)
+					if node.name == "__typename" {
+						sb.AppendByte(b'"')
+						sb.Append(typeName)
+						sb.AppendByte(b'"')
+					} else {
+						match fields.Get(node.name) {
+							.Some(fdef) => {
+								let argsJson = if node.argsCount <= 0i32 {
+									"{}"
+								} else {
+									let varsMap = match varsOpt {
+										.Some(m) => m
+										.None => Map[String, json.Value].New()
+									}
+									BuildArgsJson(doc, node.argsStart, node.argsCount, varsMap)
+								}
+								let resolver = fdef.resolver
+								match resolver(argsJson, "{}") {
+									.Ok(rawJson) => {
+										if rawJson.Len() == 0 {
+											sb.Append("null")
+										} else if node.firstChild != NO_NODE {
+											let depth = if limits.maxDepth < 1 {
+												1
+											} else {
+												limits.maxDepth
+											}
+											let varsMap = match varsOpt {
+												.Some(m) => m
+												.None => Map[String, json.Value].New()
+											}
+											match json.ParseWith(
+												rawJson,
+												json.ParseConfig{ allowDuplicateKeys: false; maxDepth: depth },
+											) {
+												.Ok(parsed) => ProjectJsonValue(
+													doc,
+													node.firstChild,
+													parsed,
+													varsMap,
+													2,
+													limits,
+													sb,
+													errors,
+												)
+												.Err(e) => {
+													errors.Push(GqlError.At(
+														.Execution,
+														"resolver returned invalid JSON: " + e.ToString(),
+														node.line,
+														node.column,
+													))
+													sb.Append("null")
+												}
+											}
+										} else {
+											sb.Append(rawJson)
+										}
+									}
+									.Err(e) => {
+										errors.Push(GqlError.At(e.kind, e.message, node.line, node.column))
+										sb.Append("null")
+									}
+								}
+							}
+							.None => {
+								errors.Push(GqlError.At(
+									.Validation,
+									"unknown field '" + node.name + "' on " + typeName,
+									node.line,
+									node.column,
+								))
+								sb.Append("null")
+							}
+						}
+					}
+				}
+				.InlineFragment => {
+					if node.typeCondition.Len() == 0 || node.typeCondition == typeName {
+						first = ExecuteRootSelectionsOpt(
+							doc,
+							node.firstChild,
+							fields,
+							typeName,
+							varsOpt,
+							limits,
+							sb,
+							errors,
+							first,
+						)
+					}
+				}
+				.FragmentSpread => {
+					match doc.fragmentIndex.Get(node.name) {
+						.Some(fIdx) => {
+							let frag = doc.fragments[fIdx as I64]
+							first = ExecuteRootSelectionsOpt(
+								doc,
+								frag.selectionRoot,
+								fields,
+								typeName,
+								varsOpt,
 								limits,
 								sb,
 								errors,

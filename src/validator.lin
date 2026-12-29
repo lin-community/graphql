@@ -7,8 +7,8 @@ struct ExpandBudget {
 	expandedComplexity: I64 = 0
 	opKind: OperationKind
 	useSchema: Bool = false
-	queryComplexity: Map[String, I64]
-	mutationComplexity: Map[String, I64]
+	queryComplexity: ?Map[String, I64] = .None
+	mutationComplexity: ?Map[String, I64] = .None
 }
 
 def ExpandBudget {
@@ -32,13 +32,16 @@ def ExpandBudget {
 		if !self.useSchema {
 			return 1
 		}
-		let mapRef = if self.opKind == .Mutation {
+		let mapOpt = if self.opKind == .Mutation {
 			self.mutationComplexity
 		} else {
 			self.queryComplexity
 		}
-		match mapRef.Get(fieldName) {
-			.Some(w) => if w < 0 { 0 } else { w }
+		match mapOpt {
+			.Some(mapRef) => match mapRef.Get(fieldName) {
+				.Some(w) => if w < 0 { 0 } else { w }
+				.None => 1
+			}
 			.None => 1
 		}
 	}
@@ -54,6 +57,9 @@ def ExpandBudget {
 }
 
 fun ValidateControlDirectives(doc: Document, dirsStart: I32, dirsCount: I32) -> Unit ! GqlError {
+	if dirsCount <= 0i32 {
+		return .Ok(.())
+	}
 	let start = dirsStart as I64
 	let count = dirsCount as I64
 	var seenInclude = false
@@ -114,7 +120,9 @@ fun ValidateSelectionRefs(doc: Document, root: NodeId, depth: I64, maxDepth: I64
 	var cur = root
 	for cur != NO_NODE {
 		let node = doc.selections[cur as I64]
-		try ValidateControlDirectives(doc, node.dirsStart, node.dirsCount)
+		if node.dirsCount > 0i32 {
+			try ValidateControlDirectives(doc, node.dirsStart, node.dirsCount)
+		}
 		match node.kind {
 			.FragmentSpread => {
 				match doc.fragmentIndex.Get(node.name) {
@@ -138,9 +146,74 @@ fun ValidateSelectionRefs(doc: Document, root: NodeId, depth: I64, maxDepth: I64
 	.Ok(.())
 }
 
+@NoGC
 fun MaxSpreadChain(limits: GqlLimits) -> I64 {
 	let scaled = limits.maxDepth * 4
 	if scaled < 64 { 64 } else { scaled }
+}
+
+fun CheckFragmentCycleArr64(
+	doc: Document,
+	fragIdx: I64,
+	var state: Array[I32, 64],
+	spreadDepth: I64,
+	maxSpread: I64,
+) -> Unit ! GqlError {
+	if spreadDepth > maxSpread {
+		return .Err(GqlError.New(.LimitExceeded, "fragment spread chain exceeds maximum depth"))
+	}
+	state[fragIdx] = 1i32
+	let frag = doc.fragments[fragIdx]
+	try CheckSelectionCycleArr64(doc, frag.selectionRoot, var state, frag.name, spreadDepth, maxSpread)
+	state[fragIdx] = 2i32
+	.Ok(.())
+}
+
+fun CheckSelectionCycleArr64(
+	doc: Document,
+	root: NodeId,
+	var state: Array[I32, 64],
+	origin: String,
+	spreadDepth: I64,
+	maxSpread: I64,
+) -> Unit ! GqlError {
+	var cur = root
+	for cur != NO_NODE {
+		let node = doc.selections[cur as I64]
+		match node.kind {
+			.FragmentSpread => {
+				match doc.fragmentIndex.Get(node.name) {
+					.Some(targetIdx) => {
+						let ti = targetIdx as I64
+						if state[ti] == 1i32 {
+							return .Err(GqlError.At(
+								.CycleDetected,
+								"fragment cycle detected involving '" + node.name + "' (from '" + origin + "')",
+								node.line,
+								node.column,
+							))
+						}
+						if state[ti] == 0i32 {
+							try CheckFragmentCycleArr64(doc, ti, var state, spreadDepth + 1, maxSpread)
+						}
+					}
+					.None => return .Err(GqlError.At(.Validation, "unknown fragment '" + node.name + "'", node.line, node.column))
+				}
+			}
+			.InlineFragment => {
+				if node.firstChild != NO_NODE {
+					try CheckSelectionCycleArr64(doc, node.firstChild, var state, origin, spreadDepth, maxSpread)
+				}
+			}
+			.Field => {
+				if node.firstChild != NO_NODE {
+					try CheckSelectionCycleArr64(doc, node.firstChild, var state, origin, spreadDepth, maxSpread)
+				}
+			}
+		}
+		cur = node.nextSibling
+	}
+	.Ok(.())
 }
 
 fun CheckFragmentCycle(
@@ -264,41 +337,98 @@ fun ValidateStructureAndCycles(doc: Document, limits: GqlLimits) -> Unit ! GqlEr
 	if opCount == 0 {
 		return .Err(GqlError.New(.Validation, "document must contain at least one operation"))
 	}
-	let seenOps: Map[String, Bool] = Map.New()
-	var anonCount: I64 = 0
-	for i in 0..opCount {
-		let op = doc.operations[i]
-		try ValidateControlDirectives(doc, op.dirsStart, op.dirsCount)
-		if op.name.Len() == 0 {
-			anonCount += 1
-		} else {
-			match seenOps.Get(op.name) {
-				.Some(_) => return .Err(GqlError.At(.Validation, "duplicate operation name '" + op.name + "'", op.line, op.column))
-				.None => seenOps.Set(op.name, true)
-			}
+	if opCount == 1 {
+		let op = doc.operations[0]
+		if op.dirsCount > 0i32 {
+			try ValidateControlDirectives(doc, op.dirsStart, op.dirsCount)
 		}
 		try ValidateSelectionRefs(doc, op.selectionRoot, 1, limits.maxDepth)
-	}
-	if anonCount > 0 && opCount > 1 {
-		return .Err(GqlError.New(.Validation, "anonymous operation must be the only operation in document"))
+	} else {
+		let seenOps: Map[String, Bool] = Map.New()
+		var anonCount: I64 = 0
+		for i in 0..opCount {
+			let op = doc.operations[i]
+			if op.dirsCount > 0i32 {
+				try ValidateControlDirectives(doc, op.dirsStart, op.dirsCount)
+			}
+			if op.name.Len() == 0 {
+				anonCount += 1
+			} else {
+				match seenOps.Get(op.name) {
+					.Some(_) => return .Err(GqlError.At(.Validation, "duplicate operation name '" + op.name + "'", op.line, op.column))
+					.None => seenOps.Set(op.name, true)
+				}
+			}
+			try ValidateSelectionRefs(doc, op.selectionRoot, 1, limits.maxDepth)
+		}
+		if anonCount > 0 {
+			return .Err(GqlError.New(.Validation, "anonymous operation must be the only operation in document"))
+		}
 	}
 	let fragCount = doc.fragments.Len()
 	for i in 0..fragCount {
 		let frag = doc.fragments[i]
-		try ValidateControlDirectives(doc, frag.dirsStart, frag.dirsCount)
+		if frag.dirsCount > 0i32 {
+			try ValidateControlDirectives(doc, frag.dirsStart, frag.dirsCount)
+		}
 		try ValidateSelectionRefs(doc, frag.selectionRoot, 1, limits.maxDepth)
 	}
 	let maxSpread = MaxSpreadChain(limits)
 	if fragCount > 0 {
-		let state = List[I32].WithCapacity(fragCount)
-		for _ in 0..fragCount {
-			state.Push(0i32)
-		}
-		for i in 0..fragCount {
-			if state[i] == 0i32 {
-				try CheckFragmentCycle(doc, i, state, 0, maxSpread)
+		if fragCount <= 64 {
+			var state = Array[I32, 64].Zero()
+			for i in 0..fragCount {
+				if state[i] == 0i32 {
+					try CheckFragmentCycleArr64(doc, i, var state, 0, maxSpread)
+				}
+			}
+		} else {
+			let state = List[I32].WithCapacity(fragCount)
+			for _ in 0..fragCount {
+				state.Push(0i32)
+			}
+			for i in 0..fragCount {
+				if state[i] == 0i32 {
+					try CheckFragmentCycle(doc, i, state, 0, maxSpread)
+				}
 			}
 		}
+	}
+	.Ok(.())
+}
+
+// Single-pass fused validation + budget counting when a document has zero fragment definitions.
+fun ValidateAndCountNoFrags(doc: Document, root: NodeId, depth: I64, var budget: ExpandBudget) -> Unit ! GqlError {
+	if depth > budget.limits.maxDepth {
+		return .Err(GqlError.New(.LimitExceeded, "nesting exceeds maxDepth"))
+	}
+	var cur = root
+	for cur != NO_NODE {
+		let node = doc.selections[cur as I64]
+		if node.dirsCount > 0i32 {
+			try ValidateControlDirectives(doc, node.dirsStart, node.dirsCount)
+		}
+		try budget.ChargeNode(node.line, node.column)
+		match node.kind {
+			.Field => {
+				if node.alias.Len() > 0 {
+					try budget.ChargeAlias(node.line, node.column)
+				}
+				try budget.ChargeComplexity(node.name, node.line, node.column)
+				if node.firstChild != NO_NODE {
+					try ValidateAndCountNoFrags(doc, node.firstChild, depth + 1, var budget)
+				}
+			}
+			.InlineFragment => {
+				if node.firstChild != NO_NODE {
+					try ValidateAndCountNoFrags(doc, node.firstChild, depth + 1, var budget)
+				}
+			}
+			.FragmentSpread => {
+				return .Err(GqlError.At(.Validation, "unknown fragment '" + node.name + "'", node.line, node.column))
+			}
+		}
+		cur = node.nextSibling
 	}
 	.Ok(.())
 }
@@ -306,18 +436,20 @@ fun ValidateStructureAndCycles(doc: Document, limits: GqlLimits) -> Unit ! GqlEr
 /// Validates operation uniqueness, fragment references/cycles, directives, and post-expansion
 /// budgets (`maxDepth`, `maxNodes`, `maxAliases`, `maxComplexity` with unit field weight).
 pub fun ValidateDocument(doc: Document, limits: GqlLimits) -> Unit ! GqlError {
+	if doc.fragments.Len() == 0 && doc.operations.Len() == 1 {
+		try limits.Validate()
+		let op = doc.operations[0]
+		if op.dirsCount > 0i32 {
+			try ValidateControlDirectives(doc, op.dirsStart, op.dirsCount)
+		}
+		var budget = ExpandBudget{ limits: limits; opKind: op.kind; useSchema: false }
+		return ValidateAndCountNoFrags(doc, op.selectionRoot, 1, var budget)
+	}
 	try ValidateStructureAndCycles(doc, limits)
-	let emptyMap: Map[String, I64] = Map.New()
 	let maxSpread = MaxSpreadChain(limits)
 	for i in 0..doc.operations.Len() {
 		let op = doc.operations[i]
-		var budget = ExpandBudget{
-			limits: limits
-			opKind: op.kind
-			useSchema: false
-			queryComplexity: emptyMap
-			mutationComplexity: emptyMap
-		}
+		var budget = ExpandBudget{ limits: limits; opKind: op.kind; useSchema: false }
 		try ExpandAndCount(doc, op.selectionRoot, 1, 0, maxSpread, var budget)
 	}
 	.Ok(.())
@@ -332,14 +464,29 @@ fun ValidateOperationWithSchema(
 	queryComplexity: Map[String, I64],
 	mutationComplexity: Map[String, I64],
 ) -> Unit ! GqlError {
+	if doc.fragments.Len() == 0 && doc.operations.Len() == 1 {
+		try limits.Validate()
+		let op = doc.operations[0]
+		if op.dirsCount > 0i32 {
+			try ValidateControlDirectives(doc, op.dirsStart, op.dirsCount)
+		}
+		var budget = ExpandBudget{
+			limits: limits
+			opKind: op.kind
+			useSchema: true
+			queryComplexity: .Some(queryComplexity)
+			mutationComplexity: .Some(mutationComplexity)
+		}
+		return ValidateAndCountNoFrags(doc, op.selectionRoot, 1, var budget)
+	}
 	try ValidateStructureAndCycles(doc, limits)
 	let op = doc.operations[opIdx]
 	var budget = ExpandBudget{
 		limits: limits
 		opKind: op.kind
 		useSchema: true
-		queryComplexity: queryComplexity
-		mutationComplexity: mutationComplexity
+		queryComplexity: .Some(queryComplexity)
+		mutationComplexity: .Some(mutationComplexity)
 	}
 	ExpandAndCount(doc, op.selectionRoot, 1, 0, MaxSpreadChain(limits), var budget)
 }

@@ -392,3 +392,80 @@ fun TestSecurityBlockStringsUnicodeEscapesAndSyntaxFailClosed(t: ^testing.Test) 
 	AssertErrorKind(ParseDocument("query A { ping } query A { ping }", limits), .Validation, t)
 	AssertErrorKind(ParseDocument("{ ping } query Named { ping }", limits), .Validation, t)
 }
+
+@Test
+fun TestParityWideListsAndManyFragmentsFallbacks(t: ^testing.Test) {
+	let limits = GqlLimits.Default()
+
+	// 1. 20 arguments, 20 variables, and 20 input-object fields (exercises linear -> Map fallback).
+	let sb = StringBuilder.WithCapacity(512)
+	sb.Append("query Wide(")
+	for i in 0..20 {
+		if i > 0 {
+			sb.Append(", ")
+		}
+		sb.Append("$v")
+		sb.AppendI64(i)
+		sb.Append(": Int = ")
+		sb.AppendI64(i)
+	}
+	sb.Append(") { echo(")
+	for i in 0..20 {
+		if i > 0 {
+			sb.Append(", ")
+		}
+		sb.Append("a")
+		sb.AppendI64(i)
+		sb.Append(": $v")
+		sb.AppendI64(i)
+	}
+	sb.Append(", obj: {")
+	for i in 0..20 {
+		if i > 0 {
+			sb.Append(", ")
+		}
+		sb.Append("k")
+		sb.AppendI64(i)
+		sb.Append(": ")
+		sb.AppendI64(i)
+	}
+	sb.Append("}) }")
+	let wideDoc = AssertOkDoc(ParseDocument(sb.Build(), limits), t)
+	t.Equal(wideDoc.varDefs.Len(), 20)
+	t.Equal(wideDoc.arguments.Len(), 21)
+
+	// Duplicate at index 19 (post-Map-upgrade) MUST still be rejected.
+	let dupArgSb = StringBuilder.WithCapacity(256)
+	dupArgSb.Append("{ echo(")
+	for i in 0..19 {
+		if i > 0 {
+			dupArgSb.Append(", ")
+		}
+		dupArgSb.Append("a")
+		dupArgSb.AppendI64(i)
+		dupArgSb.Append(": 1")
+	}
+	dupArgSb.Append(", a0: 2) }")
+	AssertErrorKind(ParseDocument(dupArgSb.Build(), limits), .Validation, t)
+
+	// 2. 70 fragments (exercises >64 List cycle-detection fallback) + cycle detection at index 68->69->68.
+	let fragSb = StringBuilder.WithCapacity(2048)
+	fragSb.Append("query Many { ...F0 } ")
+	for i in 0..70 {
+		fragSb.Append("fragment F")
+		fragSb.AppendI64(i)
+		fragSb.Append(" on Query { ping } ")
+	}
+	let manyDoc = AssertOkDoc(ParseDocument(fragSb.Build(), limits), t)
+	t.Equal(manyDoc.FragmentCount(), 70)
+
+	let cycSb = StringBuilder.WithCapacity(2048)
+	cycSb.Append("query ManyCyc { ...F0 } ")
+	for i in 0..68 {
+		cycSb.Append("fragment F")
+		cycSb.AppendI64(i)
+		cycSb.Append(" on Query { ping } ")
+	}
+	cycSb.Append("fragment F68 on Query { ...F69 } fragment F69 on Query { ...F68 }")
+	AssertErrorKind(ParseDocument(cycSb.Build(), limits), .CycleDetected, t)
+}

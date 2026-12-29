@@ -253,30 +253,61 @@ def Lexer {
 		self.pos += 1
 		self.column += 1
 		let contentStart = self.pos
-		var hasEscape = false
-		let sb = StringBuilder.WithCapacity(16)
-		var chunkStart = contentStart
+		// Zero-allocation fast scan for plain unescaped string literals.
+		var scan = contentStart
+		let bytes = self.bytes
+		let n = self.len
+		var hitEscape = false
+		for scan < n {
+			let b = bytes[scan]
+			if b == b'"' {
+				let plain = self.src.Slice(contentStart, scan)
+				self.column += scan - contentStart + 1
+				self.pos = scan + 1
+				return .Ok(Token{
+					kind: .Str
+					start: start
+					end: self.pos
+					line: line
+					column: col
+					text: plain
+					hasText: true
+				})
+			}
+			if b == b'\\' {
+				hitEscape = true
+				break
+			}
+			if b == b'\n' || b == b'\r' {
+				return .Err(GqlError.At(.Syntax, "unterminated string literal", line, col))
+			}
+			if b < 0x20u8 && b != b'\t' {
+				return .Err(GqlError.At(
+					.Syntax,
+					"invalid control byte in string literal",
+					self.line,
+					self.column + (scan - contentStart),
+				))
+			}
+			scan += 1
+		}
+		if !hitEscape {
+			return .Err(GqlError.At(.Syntax, "unterminated string literal", line, col))
+		}
+		let sb = StringBuilder.WithCapacity(scan - contentStart + 16)
+		if scan > contentStart {
+			sb.AppendSlice(bytes[contentStart..scan])
+		}
+		self.column += scan - contentStart
+		self.pos = scan
+		var chunkStart = scan
 		for self.pos < self.len {
 			let b = self.bytes[self.pos]
 			if b == b'"' {
 				let end = self.pos + 1
-				if hasEscape {
-					if self.pos > chunkStart {
-						sb.Append(self.src.Slice(chunkStart, self.pos))
-					}
-					self.pos = end
-					self.column += 1
-					return .Ok(Token{
-						kind: .Str
-						start: start
-						end: end
-						line: line
-						column: col
-						text: sb.Build()
-						hasText: true
-					})
+				if self.pos > chunkStart {
+					sb.AppendSlice(self.bytes[chunkStart..self.pos])
 				}
-				let plain = self.src.Slice(contentStart, self.pos)
 				self.pos = end
 				self.column += 1
 				return .Ok(Token{
@@ -285,7 +316,7 @@ def Lexer {
 					end: end
 					line: line
 					column: col
-					text: plain
+					text: sb.Build()
 					hasText: true
 				})
 			}
@@ -297,9 +328,8 @@ def Lexer {
 			}
 			if b == b'\\' {
 				if self.pos > chunkStart {
-					sb.Append(self.src.Slice(chunkStart, self.pos))
+					sb.AppendSlice(self.bytes[chunkStart..self.pos])
 				}
-				hasEscape = true
 				self.pos += 1
 				self.column += 1
 				if self.pos >= self.len {

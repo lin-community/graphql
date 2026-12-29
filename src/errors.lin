@@ -154,6 +154,17 @@ pub struct GraphQlResponse {
 	pub errors: List[GqlError]
 }
 
+@NoGC
+fun CopySliceToArr256(var dst: Array[U8, 256], pos: I64, src: Slice[U8]) -> I64 {
+	let n = src.Len()
+	var i: I64 = 0
+	for i < n {
+		dst[pos + i] = src[i]
+		i += 1
+	}
+	pos + n
+}
+
 def GraphQlResponse {
 	/// Serializes the response to a standard RFC 8259 GraphQL JSON envelope.
 	pub fun ToJson(self) -> String {
@@ -161,6 +172,14 @@ def GraphQlResponse {
 			"null"
 		} else {
 			self.dataJson
+		}
+		if self.errors.Len() == 0 && data.Len() + 10 <= 256 {
+			var tmp = Array[U8, 256].Zero()
+			var p = CopySliceToArr256(var tmp, 0, b"{\"data\":")
+			p = CopySliceToArr256(var tmp, p, data.Bytes())
+			tmp[p] = b'}'
+			p += 1
+			return String.FromBytes(tmp.AsSlice()[0..p])
 		}
 		let cap = data.Len() + 32 + self.errors.Len() * 96
 		let sb = StringBuilder.WithCapacity(cap)

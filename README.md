@@ -20,7 +20,7 @@ Add `lin-community/graphql` to your `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/graphql" = "0.1.2"
+"lin-community/graphql" = "0.1.4"
 ```
 
 ## Quick Start
@@ -80,14 +80,14 @@ match graphql.ParseDocument("{ ping }", limits) {
 
 ## Performance Baselines
 
-Measured with `lin bench . --samples 5 --time 200ms` on `lin 0.20.2` (`aarch64-macos`, warmup `50ms`):
+Measured on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`, `lin bench . --samples 5 --time 200ms`, `0 unsafe`):
 
-| Benchmark | Median | +/- | Throughput | B/op | allocs/op |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchLexSmallQuery` | `6.3 us` | `3.6%` | `4.1 MB/s` | `1.2 KB` | `3` |
-| `BenchParseMediumQuery` | `70.1 us` | `2.5%` | `2.1 MB/s` | `7.6 KB` | `42` |
-| `BenchValidateFragmentQuery` | `12.6 us` | `17.8%` | `17.5 MB/s` | `577 B` | `7` |
-| `BenchExecuteQuery5Fields` | `53.7 us` | `13.4%` | `-` | `4.1 KB` | `26` |
+| Benchmark | `0.1.3` Baseline | `0.1.4` Optimized | Speedup | Allocs / op |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchValidateFragmentQuery` | `2.5 us` (`573 B`) | `1.1 us` (`0 B`) | **2.27x** | `7 -> 0` |
+| `BenchLexSmallQuery` | `1.4 us` (`18.9 MB/s`) | `875.2 ns` (`29.4 MB/s`) | **1.60x** | `3 -> 2` |
+| `BenchParseMediumQuery` | `16.0 us` (`7.6 KB`) | `11.4 us` (`4.3 KB`) | **1.40x** | `42 -> 16` |
+| `BenchExecuteQuery5Fields` | `8.5 us` (`4.1 KB`) | `7.1 us` (`3.0 KB`) | **1.20x** | `26 -> 20` |
 
 ## Known Limitations
 
