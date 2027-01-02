@@ -1,0 +1,177 @@
+//! Zero-AST fast path for flat shorthand root queries (`{ f1 a: f2 ... }`).
+
+struct SimpleQueryScan {
+	ok: Bool = false
+	count: I64 = 0
+	aliasCount: I64 = 0
+	nameStart: Array[I64, 16] = Array[I64, 16].Zero()
+	nameEnd: Array[I64, 16] = Array[I64, 16].Zero()
+	keyStart: Array[I64, 16] = Array[I64, 16].Zero()
+	keyEnd: Array[I64, 16] = Array[I64, 16].Zero()
+	line: Array[I64, 16] = Array[I64, 16].Zero()
+	col: Array[I64, 16] = Array[I64, 16].Zero()
+}
+
+// Zero-AST fast scanner for flat shorthand root queries `{ f1 a: f2 ... }` (<= 16 fields).
+@NoGC
+fun ScanSimpleShorthandQuery(bytes: Slice[U8], n: I64, limits: GqlLimits) -> SimpleQueryScan {
+	var out = SimpleQueryScan{}
+	if n > limits.maxBytes || limits.maxDepth < 1 {
+		return out
+	}
+	let open = ScanNextTokenNoGC(bytes, n, 0, 1, 1)
+	if open.errCode != 0 || open.kind != .LBrace {
+		return out
+	}
+	var tok = ScanNextTokenNoGC(bytes, n, open.nextPos, open.nextLine, open.nextCol)
+	if tok.errCode != 0 || tok.kind != .Name {
+		return out
+	}
+	for tok.kind == .Name {
+		if out.count >= 16 {
+			return out
+		}
+		let firstStart = tok.start
+		let firstEnd = tok.end
+		let fieldLine = tok.line
+		let fieldCol = tok.column
+		let next = ScanNextTokenNoGC(bytes, n, tok.nextPos, tok.nextLine, tok.nextCol)
+		if next.errCode != 0 {
+			return out
+		}
+		var nStart = firstStart
+		var nEnd = firstEnd
+		var afterField = next
+		if next.kind == .Colon {
+			out.aliasCount += 1
+			let real = ScanNextTokenNoGC(bytes, n, next.nextPos, next.nextLine, next.nextCol)
+			if real.errCode != 0 || real.kind != .Name {
+				return out
+			}
+			nStart = real.start
+			nEnd = real.end
+			afterField = ScanNextTokenNoGC(bytes, n, real.nextPos, real.nextLine, real.nextCol)
+			if afterField.errCode != 0 {
+				return out
+			}
+		}
+		let idx = out.count
+		out.nameStart[idx] = nStart
+		out.nameEnd[idx] = nEnd
+		out.keyStart[idx] = firstStart
+		out.keyEnd[idx] = firstEnd
+		out.line[idx] = fieldLine
+		out.col[idx] = fieldCol
+		out.count = idx + 1
+		tok = afterField
+	}
+	if tok.kind != .RBrace {
+		return out
+	}
+	let eof = ScanNextTokenNoGC(bytes, n, tok.nextPos, tok.nextLine, tok.nextCol)
+	if eof.errCode != 0 || eof.kind != .Eof {
+		return out
+	}
+	if out.count + 1 > limits.maxNodes || out.aliasCount > limits.maxAliases {
+		return out
+	}
+	out.ok = true
+	out
+}
+
+fun ResolveSimpleFieldValue(schema: Schema, name: String, line: I64, col: I64, errors: List[GqlError]) -> String {
+	if name.Len() == 10 && name == "__typename" {
+		return #""Query""#
+	}
+	match schema.queryFields.Get(name) {
+		.Some(fdef) => {
+			let resolver = fdef.resolver
+			match resolver("{}", "{}") {
+				.Ok(rawJson) => if rawJson.Len() == 0 { "null" } else { rawJson }
+				.Err(e) => {
+					errors.Push(GqlError.At(e.kind, e.message, line, col))
+					"null"
+				}
+			}
+		}
+		.None => {
+			errors.Push(GqlError.At(.Validation, "unknown field '" + name + "' on Query", line, col))
+			"null"
+		}
+	}
+}
+
+fun TryExecuteSimpleQuery(
+	schema: Schema,
+	query: String,
+	limits: GqlLimits,
+	errors: List[GqlError],
+) -> ?GraphQlResponse {
+	let bytes = query.Bytes()
+	let scan = ScanSimpleShorthandQuery(bytes, bytes.Len(), limits)
+	if !scan.ok {
+		return .None
+	}
+	var complexity: I64 = 0
+	for i in 0..scan.count {
+		let name = query[scan.nameStart[i]..scan.nameEnd[i]]
+		let w = match schema.queryComplexity.Get(name) {
+			.Some(v) => if v < 0 { 0 } else { v }
+			.None => 1
+		}
+		if w > limits.maxComplexity - complexity {
+			return .None
+		}
+		complexity += w
+	}
+	var buf = Array[U8, 256].Zero()
+	var bufPos: I64 = 1
+	buf[0] = b'{'
+	var sbOpt: ?StringBuilder = .None
+	for i in 0..scan.count {
+		let key = query[scan.keyStart[i]..scan.keyEnd[i]]
+		let name = query[scan.nameStart[i]..scan.nameEnd[i]]
+		let valJson = ResolveSimpleFieldValue(schema, name, scan.line[i], scan.col[i], errors)
+		let commaLen: I64 = if i > 0 { 1 } else { 0 }
+		let need = commaLen + 1 + key.Len() + 2 + valJson.Len() + 1
+		match sbOpt {
+			.Some(sb) => {
+				_ = WriteParsedFieldKey(sb, key, i == 0)
+				sb.Append(valJson)
+			}
+			.None => {
+				if bufPos + need <= 256 {
+					if i > 0 {
+						buf[bufPos] = b','
+						bufPos += 1
+					}
+					buf[bufPos] = b'"'
+					bufPos += 1
+					bufPos = CopySliceToArr256(var buf, bufPos, key.Bytes())
+					buf[bufPos] = b'"'
+					buf[bufPos + 1] = b':'
+					bufPos += 2
+					bufPos = CopySliceToArr256(var buf, bufPos, valJson.Bytes())
+				} else {
+					let sb = StringBuilder.WithCapacity(bufPos + need + 64)
+					sb.AppendSlice(buf.AsSlice()[0..bufPos])
+					_ = WriteParsedFieldKey(sb, key, i == 0)
+					sb.Append(valJson)
+					sbOpt = .Some(sb)
+				}
+			}
+		}
+	}
+	let dataJson = match sbOpt {
+		.Some(sb) => {
+			sb.AppendByte(b'}')
+			sb.Build()
+		}
+		.None => {
+			buf[bufPos] = b'}'
+			bufPos += 1
+			String.FromBytes(buf.AsSlice()[0..bufPos])
+		}
+	}
+	.Some(GraphQlResponse{ dataJson: dataJson; errors: errors })
+}

@@ -1,0 +1,158 @@
+//! JSON field key serialization and nested GraphQL selection-set response projection.
+
+import std.json
+
+@NoGC
+fun NeedsJsonKeyEscape(bs: Slice[U8]) -> Bool {
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b < 0x20u8 || b == b'"' || b == b'\\' {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun WriteJsonFieldKey(sb: StringBuilder, key: String, first: Bool) -> Bool {
+	if !first {
+		sb.AppendByte(b',')
+	}
+	sb.AppendByte(b'"')
+	if NeedsJsonKeyEscape(key.Bytes()) {
+		sb.Append(json.EscapeString(key))
+	} else {
+		sb.Append(key)
+	}
+	sb.AppendByte(b'"')
+	sb.AppendByte(b':')
+	false
+}
+
+fun WriteParsedFieldKey(sb: StringBuilder, key: String, first: Bool) -> Bool {
+	if !first {
+		sb.AppendByte(b',')
+	}
+	sb.AppendByte(b'"')
+	sb.Append(key)
+	sb.AppendByte(b'"')
+	sb.AppendByte(b':')
+	false
+}
+
+fun ProjectJsonValue(
+	doc: Document,
+	selRoot: NodeId,
+	value: json.Value,
+	vars: Map[String, json.Value],
+	depth: I64,
+	limits: GqlLimits,
+	sb: StringBuilder,
+	errors: List[GqlError],
+) {
+	if depth > limits.maxDepth {
+		errors.Push(GqlError.New(.LimitExceeded, "response projection exceeds maxDepth"))
+		sb.Append("null")
+		return
+	}
+	match value {
+		.Null => sb.Append("null")
+		.Arr(items) => {
+			sb.AppendByte(b'[')
+			for i in 0..items.Len() {
+				if i > 0 {
+					sb.AppendByte(b',')
+				}
+				ProjectJsonValue(doc, selRoot, items[i], vars, depth, limits, sb, errors)
+			}
+			sb.AppendByte(b']')
+		}
+		.Obj(entries) => {
+			sb.AppendByte(b'{')
+			_ = ProjectObjectSelection(doc, selRoot, entries, vars, depth, limits, sb, errors, true)
+			sb.AppendByte(b'}')
+		}
+		_ => sb.Append(value.Stringify())
+	}
+}
+
+fun ProjectFieldEntry(
+	doc: Document,
+	node: SelectionNode,
+	entries: Map[String, json.Value],
+	vars: Map[String, json.Value],
+	depth: I64,
+	limits: GqlLimits,
+	sb: StringBuilder,
+	errors: List[GqlError],
+	first: Bool,
+) -> Bool {
+	let respKey = if node.alias.Len() > 0 {
+		node.alias
+	} else {
+		node.name
+	}
+	let nextFirst = WriteJsonFieldKey(sb, respKey, first)
+	match entries.Get(node.name) {
+		.Some(v) => {
+			if node.firstChild != NO_NODE {
+				ProjectJsonValue(doc, node.firstChild, v, vars, depth + 1, limits, sb, errors)
+			} else {
+				sb.Append(v.Stringify())
+			}
+		}
+		.None => sb.Append("null")
+	}
+	nextFirst
+}
+
+fun ProjectObjectSelection(
+	doc: Document,
+	selRoot: NodeId,
+	entries: Map[String, json.Value],
+	vars: Map[String, json.Value],
+	depth: I64,
+	limits: GqlLimits,
+	sb: StringBuilder,
+	errors: List[GqlError],
+	firstIn: Bool,
+) -> Bool {
+	var first = firstIn
+	var cur = selRoot
+	for cur != NO_NODE {
+		let node = doc.selections[cur as I64]
+		cur = node.nextSibling
+		if node.dirsCount > 0i32 {
+			let inc = match ShouldIncludeSelection(doc, node.dirsStart, node.dirsCount, vars) {
+				.Ok(b) => b
+				.Err(e) => {
+					errors.Push(e)
+					false
+				}
+			}
+			if !inc {
+				continue
+			}
+		}
+		match node.kind {
+			.Field => {
+				first = ProjectFieldEntry(doc, node, entries, vars, depth, limits, sb, errors, first)
+			}
+			.InlineFragment => {
+				first = ProjectObjectSelection(doc, node.firstChild, entries, vars, depth + 1, limits, sb, errors, first)
+			}
+			.FragmentSpread => {
+				match doc.fragmentIndex.Get(node.name) {
+					.Some(fIdx) => {
+						let frag = doc.fragments[fIdx as I64]
+						first = ProjectObjectSelection(doc, frag.selectionRoot, entries, vars, depth, limits, sb, errors, first)
+					}
+					.None => errors.Push(GqlError.At(.Validation, "unknown fragment '" + node.name + "'", node.line, node.column))
+				}
+			}
+		}
+	}
+	first
+}

@@ -127,450 +127,6 @@ pub struct Lexer {
 	column: I64
 }
 
-@NoGC
-fun IsNameStart(b: U8) -> Bool {
-	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
-}
-
-@NoGC
-fun IsNameContinue(b: U8) -> Bool {
-	IsNameStart(b) || (b >= b'0' && b <= b'9')
-}
-
-@NoGC
-fun IsDigit(b: U8) -> Bool {
-	b >= b'0' && b <= b'9'
-}
-
-// Returns (endPos, isFloat, errCode):
-// errCode: 0=ok, 1=invalid number, 2=leading zero, 3=expected frac digit, 4=expected exp digit, 5=invalid trailing char
-@NoGC
-fun ScanNumber(bytes: Slice[U8], n: I64, start: I64) -> struct(I64, Bool, I64) {
-	var p = start
-	var isFloat = false
-	if bytes[p] == b'-' {
-		p += 1
-	}
-	if p >= n || !IsDigit(bytes[p]) {
-		return .(p, false, 1)
-	}
-	if bytes[p] == b'0' {
-		p += 1
-		if p < n && IsDigit(bytes[p]) {
-			return .(p, false, 2)
-		}
-	} else {
-		for p < n && IsDigit(bytes[p]) {
-			p += 1
-		}
-	}
-	if p < n && bytes[p] == b'.' {
-		isFloat = true
-		p += 1
-		if p >= n || !IsDigit(bytes[p]) {
-			return .(p, true, 3)
-		}
-		for p < n && IsDigit(bytes[p]) {
-			p += 1
-		}
-	}
-	if p < n && (bytes[p] == b'e' || bytes[p] == b'E') {
-		isFloat = true
-		p += 1
-		if p < n && (bytes[p] == b'+' || bytes[p] == b'-') {
-			p += 1
-		}
-		if p >= n || !IsDigit(bytes[p]) {
-			return .(p, true, 4)
-		}
-		for p < n && IsDigit(bytes[p]) {
-			p += 1
-		}
-	}
-	if p < n && (IsNameStart(bytes[p]) || bytes[p] == b'.') {
-		return .(p, isFloat, 5)
-	}
-	.(p, isFloat, 0)
-}
-
-// @NoGC token scan result for all non-string tokens (zero GC barriers, zero Result wrappers).
-// errCode: 0 = ok, -1 = string literal (delegate to ReadString),
-// 1 = NUL in comment, 2 = NUL byte, 3 = invalid number, 4 = leading zero,
-// 5 = frac digit, 6 = exp digit, 7 = trailing number char, 8 = bad dot, 9 = unexpected char
-struct RawScanTok {
-	kind: TokenKind
-	start: I64
-	end: I64
-	line: I64
-	column: I64
-	nextPos: I64
-	nextLine: I64
-	nextCol: I64
-	errCode: I64
-}
-
-@NoGC
-fun ScanNextTokenNoGC(bytes: Slice[U8], n: I64, posIn: I64, lineIn: I64, colIn: I64) -> RawScanTok {
-	var p = posIn
-	var line = lineIn
-	var col = colIn
-	for p < n {
-		let b = bytes[p]
-		if b == b' ' || b == b'\t' || b == b',' {
-			p += 1
-			col += 1
-		} else if b == b'\n' {
-			p += 1
-			line += 1
-			col = 1
-		} else if b == b'\r' {
-			p += 1
-			if p < n && bytes[p] == b'\n' {
-				p += 1
-			}
-			line += 1
-			col = 1
-		} else if b == b'#' {
-			p += 1
-			col += 1
-			for p < n {
-				let c = bytes[p]
-				if c == b'\n' || c == b'\r' {
-					break
-				}
-				if c == 0u8 {
-					return RawScanTok{
-						kind: .Eof
-						start: p
-						end: p
-						line: line
-						column: col
-						nextPos: p
-						nextLine: line
-						nextCol: col
-						errCode: 1
-					}
-				}
-				p += 1
-				col += 1
-			}
-		} else if b == 0xEFu8 && n - p >= 3 && bytes[p + 1] == 0xBBu8 && bytes[p + 2] == 0xBFu8 {
-			p += 3
-		} else {
-			break
-		}
-	}
-	let start = p
-	if p >= n {
-		return RawScanTok{
-			kind: .Eof
-			start: start
-			end: start
-			line: line
-			column: col
-			nextPos: p
-			nextLine: line
-			nextCol: col
-			errCode: 0
-		}
-	}
-	let b = bytes[p]
-	if IsNameStart(b) {
-		p += 1
-		for p < n && IsNameContinue(bytes[p]) {
-			p += 1
-		}
-		return RawScanTok{
-			kind: .Name
-			start: start
-			end: p
-			line: line
-			column: col
-			nextPos: p
-			nextLine: line
-			nextCol: col + (p - start)
-			errCode: 0
-		}
-	}
-	if b == b'{' {
-		return RawScanTok{
-			kind: .LBrace
-			start: start
-			end: start + 1
-			line: line
-			column: col
-			nextPos: start + 1
-			nextLine: line
-			nextCol: col + 1
-			errCode: 0
-		}
-	}
-	if b == b'}' {
-		return RawScanTok{
-			kind: .RBrace
-			start: start
-			end: start + 1
-			line: line
-			column: col
-			nextPos: start + 1
-			nextLine: line
-			nextCol: col + 1
-			errCode: 0
-		}
-	}
-	if b == b'(' {
-		return RawScanTok{
-			kind: .LParen
-			start: start
-			end: start + 1
-			line: line
-			column: col
-			nextPos: start + 1
-			nextLine: line
-			nextCol: col + 1
-			errCode: 0
-		}
-	}
-	if b == b')' {
-		return RawScanTok{
-			kind: .RParen
-			start: start
-			end: start + 1
-			line: line
-			column: col
-			nextPos: start + 1
-			nextLine: line
-			nextCol: col + 1
-			errCode: 0
-		}
-	}
-	if b == b':' {
-		return RawScanTok{
-			kind: .Colon
-			start: start
-			end: start + 1
-			line: line
-			column: col
-			nextPos: start + 1
-			nextLine: line
-			nextCol: col + 1
-			errCode: 0
-		}
-	}
-	if b == b'$' {
-		return RawScanTok{
-			kind: .Dollar
-			start: start
-			end: start + 1
-			line: line
-			column: col
-			nextPos: start + 1
-			nextLine: line
-			nextCol: col + 1
-			errCode: 0
-		}
-	}
-	if b == b'!' {
-		return RawScanTok{
-			kind: .Bang
-			start: start
-			end: start + 1
-			line: line
-			column: col
-			nextPos: start + 1
-			nextLine: line
-			nextCol: col + 1
-			errCode: 0
-		}
-	}
-	if b == b'@' {
-		return RawScanTok{
-			kind: .At
-			start: start
-			end: start + 1
-			line: line
-			column: col
-			nextPos: start + 1
-			nextLine: line
-			nextCol: col + 1
-			errCode: 0
-		}
-	}
-	if b == b'=' {
-		return RawScanTok{
-			kind: .Equals
-			start: start
-			end: start + 1
-			line: line
-			column: col
-			nextPos: start + 1
-			nextLine: line
-			nextCol: col + 1
-			errCode: 0
-		}
-	}
-	if b == b'[' {
-		return RawScanTok{
-			kind: .LBracket
-			start: start
-			end: start + 1
-			line: line
-			column: col
-			nextPos: start + 1
-			nextLine: line
-			nextCol: col + 1
-			errCode: 0
-		}
-	}
-	if b == b']' {
-		return RawScanTok{
-			kind: .RBracket
-			start: start
-			end: start + 1
-			line: line
-			column: col
-			nextPos: start + 1
-			nextLine: line
-			nextCol: col + 1
-			errCode: 0
-		}
-	}
-	if b == b'|' {
-		return RawScanTok{
-			kind: .Pipe
-			start: start
-			end: start + 1
-			line: line
-			column: col
-			nextPos: start + 1
-			nextLine: line
-			nextCol: col + 1
-			errCode: 0
-		}
-	}
-	if b == b'&' {
-		return RawScanTok{
-			kind: .Amp
-			start: start
-			end: start + 1
-			line: line
-			column: col
-			nextPos: start + 1
-			nextLine: line
-			nextCol: col + 1
-			errCode: 0
-		}
-	}
-	if IsDigit(b) || b == b'-' {
-		let num = ScanNumber(bytes, n, start)
-		let endPos = num.0
-		let ec = if num.2 == 0 { 0 } else { num.2 + 2 }
-		return RawScanTok{
-			kind: if num.1 { .Float } else { .Int }
-			start: start
-			end: endPos
-			line: line
-			column: col
-			nextPos: endPos
-			nextLine: line
-			nextCol: col + (endPos - start)
-			errCode: ec
-		}
-	}
-	if b == b'"' {
-		return RawScanTok{
-			kind: .Str
-			start: start
-			end: start
-			line: line
-			column: col
-			nextPos: start
-			nextLine: line
-			nextCol: col
-			errCode: -1
-		}
-	}
-	if b == b'.' {
-		if start + 2 < n && bytes[start + 1] == b'.' && bytes[start + 2] == b'.' {
-			return RawScanTok{
-				kind: .Spread
-				start: start
-				end: start + 3
-				line: line
-				column: col
-				nextPos: start + 3
-				nextLine: line
-				nextCol: col + 3
-				errCode: 0
-			}
-		}
-		return RawScanTok{
-			kind: .Eof
-			start: start
-			end: start
-			line: line
-			column: col
-			nextPos: start
-			nextLine: line
-			nextCol: col
-			errCode: 8
-		}
-	}
-	if b == 0u8 {
-		return RawScanTok{
-			kind: .Eof
-			start: start
-			end: start
-			line: line
-			column: col
-			nextPos: start
-			nextLine: line
-			nextCol: col
-			errCode: 2
-		}
-	}
-	RawScanTok{
-		kind: .Eof
-		start: start
-		end: start
-		line: line
-		column: col
-		nextPos: start + 1
-		nextLine: line
-		nextCol: col + 1
-		errCode: 9
-	}
-}
-
-fun RawScanTokError(r: RawScanTok) -> GqlError {
-	let ec = r.errCode
-	if ec == 1 {
-		return GqlError.At(.Syntax, "unexpected NUL byte in comment", r.line, r.column)
-	}
-	if ec == 2 {
-		return GqlError.At(.Syntax, "unexpected NUL byte", r.line, r.column)
-	}
-	if ec == 3 {
-		return GqlError.At(.Syntax, "invalid number", r.line, r.column)
-	}
-	if ec == 4 {
-		return GqlError.At(.Syntax, "invalid number: leading zero", r.line, r.column)
-	}
-	if ec == 5 {
-		return GqlError.At(.Syntax, "invalid float: expected fractional digit", r.line, r.column)
-	}
-	if ec == 6 {
-		return GqlError.At(.Syntax, "invalid float: expected exponent digit", r.line, r.column)
-	}
-	if ec == 7 {
-		return GqlError.At(.Syntax, "invalid character following number", r.line, r.column)
-	}
-	if ec == 8 {
-		return GqlError.At(.Syntax, "unexpected '.' (expected '...')", r.line, r.column)
-	}
-	GqlError.At(.Syntax, "unexpected character", r.line, r.column)
-}
-
 def Lexer {
 	/// Constructs a lexer after validating `limits.maxBytes`.
 	pub fun New(src: String, limits: GqlLimits) -> Lexer ! GqlError {
@@ -640,8 +196,13 @@ def Lexer {
 
 /// Tokenizes an entire GraphQL query string into a list of tokens ending with `Eof`.
 pub fun LexAll(src: String, limits: GqlLimits) -> List[Token] ! GqlError {
-	var lex = try Lexer.New(src, limits)
-	let est = src.Len() / 2 + 4
+	try limits.Validate()
+	if src.Len() > limits.maxBytes {
+		return .Err(GqlError.At(.LimitExceeded, "query exceeds maxBytes", 1, 1))
+	}
+	let bytes = src.Bytes()
+	let n = bytes.Len()
+	let est = n / 2 + 2
 	let initCap = if est < 16 {
 		16
 	} else if est > 4096 {
@@ -650,13 +211,14 @@ pub fun LexAll(src: String, limits: GqlLimits) -> List[Token] ! GqlError {
 		est
 	}
 	let out = List[Token].WithCapacity(initCap)
-	let bytes = lex.bytes
-	let n = lex.len
+	var pos: I64 = 0
+	var line: I64 = 1
+	var col: I64 = 1
 	for true {
-		let r = ScanNextTokenNoGC(bytes, n, lex.pos, lex.line, lex.column)
-		lex.pos = r.nextPos
-		lex.line = r.nextLine
-		lex.column = r.nextCol
+		let r = ScanNextTokenNoGC(bytes, n, pos, line, col)
+		pos = r.nextPos
+		line = r.nextLine
+		col = r.nextCol
 		if r.errCode == 0 {
 			out.Push(Token{
 				kind: r.kind
@@ -669,7 +231,18 @@ pub fun LexAll(src: String, limits: GqlLimits) -> List[Token] ! GqlError {
 				break
 			}
 		} else if r.errCode == -1 {
+			var lex = Lexer{
+				src: src
+				bytes: bytes
+				len: n
+				pos: pos
+				line: line
+				column: col
+			}
 			let tok = try lex.ReadString(r.start, r.line, r.column)
+			pos = lex.pos
+			line = lex.line
+			col = lex.column
 			out.Push(tok)
 		} else {
 			return .Err(RawScanTokError(r))

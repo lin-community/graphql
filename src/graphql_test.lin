@@ -123,16 +123,11 @@ fun ParseJsonObj(raw: String, t: ^testing.Test) -> Map[String, json.Value] {
 	}
 }
 
-// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-061 and #ISSUE-069 (place concurrent --race test first with Channel token gate)
 @When(BuildTarget.HAS_THREADS)
 @Test
 fun TestConcurrentSchemaExecuteRace(t: ^testing.Test) {
 	let schema = MakeTestSchema()
 	let limits = GqlLimits.Default()
-	let gate = Channel[I64].New(4)
-	for g in 0..4 {
-		_ = gate.TrySend(g)
-	}
 	let q1 = "query Get($id: Int!) { user(id: $id) { ...U } ping } fragment U on User { id name }"
 	let q2 = "{ __typename a: ping b: posts { id title } }"
 	let q3 = #"mutation M { createUser(name: "Bob") { created } }"#
@@ -141,7 +136,6 @@ fun TestConcurrentSchemaExecuteRace(t: ^testing.Test) {
 	let h1 = spawn {
 		var ok = 0
 		for i in 0..200 {
-			let tok = <-gate ?? 0
 			let r = schema.Execute(
 				GraphQlRequest{
 					query: q1
@@ -153,43 +147,36 @@ fun TestConcurrentSchemaExecuteRace(t: ^testing.Test) {
 			if r.errors.Len() == 0 && r.ToJson().Contains(#""Alice""#) {
 				ok += 1
 			}
-			_ = gate <- tok
 		}
 		ok
 	}
 	let h2 = spawn {
 		var ok = 0
 		for _ in 0..200 {
-			let tok = <-gate ?? 0
 			let r = schema.Execute(GraphQlRequest{ query: q2 }, limits)
 			if r.errors.Len() == 0 && r.ToJson().Contains(#""Query""#) {
 				ok += 1
 			}
-			_ = gate <- tok
 		}
 		ok
 	}
 	let h3 = spawn {
 		var ok = 0
 		for _ in 0..200 {
-			let tok = <-gate ?? 0
 			let r = schema.Execute(GraphQlRequest{ query: q3 }, limits)
 			if r.errors.Len() == 0 && r.ToJson().Contains(#""created":true"#) {
 				ok += 1
 			}
-			_ = gate <- tok
 		}
 		ok
 	}
 	let h4 = spawn {
 		var rejected = 0
 		for _ in 0..200 {
-			let tok = <-gate ?? 0
 			let r = schema.Execute(GraphQlRequest{ query: q4 }, limits)
 			if r.errors.Len() == 1 && r.errors[0].kind == .CycleDetected {
 				rejected += 1
 			}
-			_ = gate <- tok
 		}
 		rejected
 	}

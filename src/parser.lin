@@ -114,8 +114,16 @@ def Parser {
 			let realTok = try self.ExpectName("expected field name after alias ':'")
 			fieldName = self.lex.TokenText(realTok)
 		}
-		let argsRange = try self.ParseArguments(depth)
-		let dirsRange = try self.ParseDirectives(depth)
+		let argsRange = if self.cur.kind == .LParen {
+			try self.ParseArguments(depth)
+		} else {
+			RangeSlice{ start: 0i32; count: 0i32 }
+		}
+		let dirsRange = if self.cur.kind == .At {
+			try self.ParseDirectives(depth)
+		} else {
+			RangeSlice{ start: 0i32; count: 0i32 }
+		}
 		let id = self.doc.selections.Len() as NodeId
 		self.doc.selections.Push(SelectionNode{
 			kind: .Field

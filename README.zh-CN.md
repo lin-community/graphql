@@ -20,7 +20,7 @@
 
 ```toml
 [dependencies]
-"lin-community/graphql" = "0.1.4"
+"lin-community/graphql" = "0.1.6"
 ```
 
 ## 快速上手
@@ -80,14 +80,14 @@ match graphql.ParseDocument("{ ping }", limits) {
 
 ## Performance Baselines
 
-在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`，`lin bench . --samples 5 --time 200ms`，`0 unsafe`）实测对比：
+在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0`，`lin bench --opt speed --time 100ms --samples 3 .`，`0 unsafe`）实测对比：
 
-| 基准测试 | `0.1.3` 基线 | `0.1.4` 优化后 | 加速比 | Allocs / op |
-| --- | ---: | ---: | ---: | ---: |
-| `BenchValidateFragmentQuery` | `2.5 us` (`573 B`) | `1.1 us` (`0 B`) | **2.27x** | `7 -> 0` |
-| `BenchLexSmallQuery` | `1.4 us` (`18.9 MB/s`) | `875.2 ns` (`29.4 MB/s`) | **1.60x** | `3 -> 2` |
-| `BenchParseMediumQuery` | `16.0 us` (`7.6 KB`) | `11.4 us` (`4.3 KB`) | **1.40x** | `42 -> 16` |
-| `BenchExecuteQuery5Fields` | `8.5 us` (`4.1 KB`) | `7.1 us` (`3.0 KB`) | **1.20x** | `26 -> 20` |
+| 基准测试 | `0.1.5` 基线 | `0.1.6` 优化后 | 耗时变化 | 吞吐量 | B/op | Allocs / op |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchLexSmallQuery` | `1.1 us` | `902.7 ns` | **-16.6%** | `28.5 MB/s` | `1.0 KB` | `2` |
+| `BenchParseMediumQuery` | `13.6 us` | `11.4 us` | **-16.8%** | `13.2 MB/s` | `4.3 KB` | `15` |
+| `BenchValidateFragmentQuery` | `1.3 us` | `1.2 us` | **-10.7%** | `184.1 MB/s` | `0 B` | `0` |
+| `BenchExecuteQuery5Fields` | `8.7 us` | `2.5 us` | **-71.5%** | `-` | `355 B` | `4` |
 
 ## Known Limitations
 
